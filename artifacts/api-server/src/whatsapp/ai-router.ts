@@ -2453,32 +2453,54 @@ export async function generateClientAiReply(
 ): Promise<string | null> {
   const isGroup = params.remoteJid.endsWith('@g.us');
 
-  const userRes = await pool.query<{ role: string; status: string }>(
-    `SELECT role, status FROM users WHERE id = $1 LIMIT 1`,
-    [params.userId]
-  );
+  const [
+    userRes,
+    dedupRes,
+    cfgRes,
+    subRes,
+    globalFlags,
+    rawBehaviorCfg,
+    userSettings,
+    contactProfile,
+  ] = await Promise.all([
+    pool.query<{ role: string; status: string }>(`SELECT role, status FROM users WHERE id = $1 LIMIT 1`, [
+      params.userId,
+    ]),
+    params.alreadyPersisted
+      ? Promise.resolve({ rowCount: 1 })
+      : pool.query(
+          `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
+           VALUES ($1, $2, $3, $4, 'inbound', $5)
+           ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING
+           RETURNING id`,
+          [params.userId, params.sessionId, params.remoteJid, params.messageId, params.text]
+        ),
+    pool.query<PersonalityRow>(`SELECT * FROM bot_personalities WHERE user_id = $1 LIMIT 1`, [params.userId]),
+    pool.query<{
+      status: string;
+      trial_ends_at: Date | null;
+      current_period_end: Date | null;
+    }>(`SELECT status, trial_ends_at, current_period_end FROM subscriptions WHERE user_id = $1 LIMIT 1`, [
+      params.userId,
+    ]),
+    getGlobalFeatureFlags(pool),
+    getBehaviorConfig(pool),
+    getUserBotSettings(pool, params.userId),
+    getContactProfile(pool, params.userId, params.remoteJid),
+  ]);
+
   const userRow = userRes.rows[0];
   if (!userRow || userRow.status !== 'active') return null;
 
   if (!params.alreadyPersisted) {
-    const dedup = await pool.query(
-      `INSERT INTO bot_messages (user_id, session_id, remote_jid, wa_message_id, direction, content)
-       VALUES ($1, $2, $3, $4, 'inbound', $5)
-       ON CONFLICT (session_id, wa_message_id, direction) DO NOTHING
-       RETURNING id`,
-      [params.userId, params.sessionId, params.remoteJid, params.messageId, params.text]
-    );
-    if (dedup.rowCount === 0) return null;
-    await pool
+    if (dedupRes.rowCount === 0) return null;
+    void pool
       .query(`UPDATE bot_connections SET last_activity_at = NOW(), updated_at = NOW() WHERE session_id = $1`, [
         params.sessionId,
       ])
       .catch(() => {});
   }
 
-  const cfgRes = await pool.query<PersonalityRow>(`SELECT * FROM bot_personalities WHERE user_id = $1 LIMIT 1`, [
-    params.userId,
-  ]);
   const cfg: PersonalityRow = cfgRes.rows[0] ?? {
     bot_name: 'Ultimate Bot',
     persona_preset: null,
@@ -2554,13 +2576,6 @@ export async function generateClientAiReply(
     }
   }
 
-  const subRes = await pool.query<{
-    status: string;
-    trial_ends_at: Date | null;
-    current_period_end: Date | null;
-  }>(`SELECT status, trial_ends_at, current_period_end FROM subscriptions WHERE user_id = $1 LIMIT 1`, [
-    params.userId,
-  ]);
   const sub = subRes.rows[0];
   const now = Date.now();
   const allowed =
@@ -2579,13 +2594,6 @@ export async function generateClientAiReply(
     });
     return null;
   }
-
-  const [globalFlags, rawBehaviorCfg, userSettings, contactProfile] = await Promise.all([
-    getGlobalFeatureFlags(pool),
-    getBehaviorConfig(pool),
-    getUserBotSettings(pool, params.userId),
-    getContactProfile(pool, params.userId, params.remoteJid),
-  ]);
 
   if (globalFlags.maintenanceMode || !globalFlags.aiRepliesEnabled || !globalFlags.autoReplyEnabled) {
     recordWorkerActivity({
@@ -2754,12 +2762,11 @@ export async function generateClientAiReply(
     if (found) extraContext += `\n[LIVE SEARCH]\n${found}`;
   }
 
-  const knowledgeContext = await loadRelevantKnowledge(pool, params.userId, raw);
-
   const isRecapCommand = new RegExp(`^(?:${escapedPrefix}(?:recap|summary)|\\/recap)\\b`, 'i').test(raw);
   const historyLimit = isRecapCommand ? 28 : Math.min(32, Math.max(cfg.max_history_messages || 18, 18));
 
-  const [histRes, ownerVoiceSamples] = await Promise.all([
+  const [knowledgeContext, histRes, ownerVoiceSamples, publicAppUrl] = await Promise.all([
+    loadRelevantKnowledge(pool, params.userId, raw),
     pool.query<{ direction: string; content: string }>(
       `SELECT direction, content
        FROM bot_messages
@@ -2774,6 +2781,7 @@ export async function generateClientAiReply(
       ]
     ),
     isRecapCommand ? Promise.resolve([] as string[]) : fetchOwnerVoiceSamples(pool, params.userId),
+    resolvePublicAppUrl(pool),
   ]);
 
   const history = histRes.rows
@@ -2842,7 +2850,6 @@ export async function generateClientAiReply(
     '';
   const toneCue = detectLanguageAndToneCue(raw);
   const aiMentioned = detectAiMentionCallout(raw);
-  const publicAppUrl = await resolvePublicAppUrl(pool);
   const personaLines = buildPersonaAndFlirtDirectives(behaviorCfg, {
     isGroup,
     contactFlirtOverride: globalFlags.flirtFeatureEnabled ? contactProfile?.flirtOverride ?? null : 'off',
@@ -3005,32 +3012,49 @@ export async function generateClientAiReply(
     { role: 'user' as const, content: userMessageContent },
   ];
 
-  const providersRes = await pool.query<{
-    id: string;
-    name: string;
-    provider_type: string;
-    base_url: string;
-    encrypted_api_key: string;
-    default_model: string;
-    priority: number;
-    last_status: string | null;
-  }>(
-    `SELECT id, name, provider_type, base_url, encrypted_api_key, default_model, priority, last_status
-     FROM ai_providers
-     WHERE enabled = true
-     ORDER BY priority ASC, name ASC`
-  );
+  void refreshLiveOpenRouterCatalog().catch(() => null);
 
-  let preferredProviderId: string | null = null;
-  if (activePinnedModel) {
-    const modRes = await pool
-      .query<{ provider_id: string | null }>(
-        `SELECT provider_id::text AS provider_id FROM ai_models WHERE id::text = $1 LIMIT 1`,
-        [activePinnedModel]
-      )
-      .catch(() => ({ rows: [] as Array<{ provider_id: string | null }> }));
-    preferredProviderId = modRes.rows[0]?.provider_id ?? null;
-  }
+  const detectedTask = detectAiTaskType({
+    text: raw,
+    mediaModality: activeModality,
+    hasDocument: Boolean(params.documentContext),
+  });
+
+  const [providersRes, modRes, controlCfg, poolOpenRouterKeys, selectorDecision, registryRowsAll] = await Promise.all([
+    pool.query<{
+      id: string;
+      name: string;
+      provider_type: string;
+      base_url: string;
+      encrypted_api_key: string;
+      default_model: string;
+      priority: number;
+      last_status: string | null;
+    }>(
+      `SELECT id, name, provider_type, base_url, encrypted_api_key, default_model, priority, last_status
+       FROM ai_providers
+       WHERE enabled = true
+       ORDER BY priority ASC, name ASC`
+    ),
+    activePinnedModel
+      ? pool
+          .query<{ provider_id: string | null }>(
+            `SELECT provider_id::text AS provider_id FROM ai_models WHERE id::text = $1 LIMIT 1`,
+            [activePinnedModel]
+          )
+          .catch(() => ({ rows: [] as Array<{ provider_id: string | null }> }))
+      : Promise.resolve({ rows: [] as Array<{ provider_id: string | null }> }),
+    getAiControlConfig(pool),
+    resolveOpenRouterApiKeys(pool).catch(() => [] as string[]),
+    selectRankedCandidatesForTask(pool, {
+      task: detectedTask,
+      userId: params.userId,
+      requireChatEndpoint: true,
+    }),
+    listRegistryModels(pool, { excludeRemoved: false }).catch(() => []),
+  ]);
+
+  const preferredProviderId: string | null = modRes.rows[0]?.provider_id ?? null;
 
   let selectedProviderForLearning:
     | {
@@ -3042,22 +3066,6 @@ export async function generateClientAiReply(
       }
     | undefined;
 
-  await refreshLiveOpenRouterCatalog().catch(() => null);
-
-  const controlCfg = await getAiControlConfig(pool);
-  const poolOpenRouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
-  const detectedTask = detectAiTaskType({
-    text: raw,
-    mediaModality: activeModality,
-    hasDocument: Boolean(params.documentContext),
-  });
-  const selectorDecision = await selectRankedCandidatesForTask(pool, {
-    task: detectedTask,
-    userId: params.userId,
-    requireChatEndpoint: true,
-  });
-
-  const registryRowsAll = await listRegistryModels(pool, { excludeRemoved: false }).catch(() => []);
   const registryByModel = new Map(registryRowsAll.map((r) => [r.modelId.toLowerCase(), r]));
 
   const failureDetails: string[] = [];
@@ -3447,7 +3455,7 @@ export async function generateClientAiReply(
               markModelHealthy(apiKey, attemptModality, model, latencyMs);
 
               if (p.provider_type === 'openrouter') {
-                await pool
+                void pool
                   .query(
                     `UPDATE openrouter_model_registry
                      SET status = 'HEALTHY', last_success_at = NOW(), last_latency_ms = $1,
@@ -3477,7 +3485,7 @@ export async function generateClientAiReply(
 
               if (json.usage) {
                 const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.id);
-                await pool
+                void pool
                   .query(
                     `INSERT INTO ai_usage (user_id, provider_id, model_id, prompt_tokens, completion_tokens, total_tokens)
                      VALUES ($1, $2, $3, $4, $5, $6)`,

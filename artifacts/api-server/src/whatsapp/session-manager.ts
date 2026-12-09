@@ -3415,7 +3415,7 @@ export class WhatsAppSessionManager {
       }
       existing.timer = setTimeout(() => {
         this.flushPendingTextBatch(key);
-      }, 600);
+      }, 100);
       return;
     }
 
@@ -3427,7 +3427,7 @@ export class WhatsAppSessionManager {
       items: [params.item],
       timer: setTimeout(() => {
         this.flushPendingTextBatch(key);
-      }, 600),
+      }, 100),
     };
     this.pendingTextBatches.set(key, batch);
   }
@@ -3539,19 +3539,20 @@ export class WhatsAppSessionManager {
     extracted: Exclude<ExtractedRichMessage, { kind: 'ignore' }>;
     extraInboundMessages?: Array<{ messageId: string; text: string }>;
   }) {
-    const active = await this.isUserActive(params.userId);
-    if (!active) return;
-
     const isGroup = params.remoteJid.endsWith('@g.us');
-    const chatIdentity = await resolveIdentity(this.pool, {
-      userId: params.userId,
-      sessionId: params.sessionId,
-      rawJid: params.remoteJid,
-      altJid: params.rawMessage.key.remoteJidAlt,
-      pushName: isGroup ? undefined : params.rawMessage.pushName,
-      sock: params.sock,
-      persist: true,
-    });
+    const [active, chatIdentity] = await Promise.all([
+      this.isUserActive(params.userId),
+      resolveIdentity(this.pool, {
+        userId: params.userId,
+        sessionId: params.sessionId,
+        rawJid: params.remoteJid,
+        altJid: params.rawMessage.key.remoteJidAlt,
+        pushName: isGroup ? undefined : params.rawMessage.pushName,
+        sock: params.sock,
+        persist: true,
+      }),
+    ]);
+    if (!active) return;
     const canonicalRemoteJid = chatIdentity.canonicalJid;
 
     const rawSenderJid =
@@ -3754,13 +3755,38 @@ export class WhatsAppSessionManager {
       },
     });
 
-    await this.pool
+    void this.pool
       .query(`UPDATE bot_connections SET last_activity_at = NOW(), updated_at = NOW() WHERE session_id = $1`, [
         params.sessionId,
       ])
       .catch(() => {});
 
-    const globalFlags = await getGlobalFeatureFlags(this.pool).catch(() => null);
+    const [globalFlags, userSettings, cfgQuickRes, behaviorQuick] = await Promise.all([
+      getGlobalFeatureFlags(this.pool).catch(() => null),
+      getUserBotSettings(this.pool, params.userId).catch(() => null),
+      this.pool
+        .query<{
+          auto_reply_enabled: boolean;
+          emergency_stop: boolean;
+          command_prefix: string | null;
+          enable_group_replies: boolean | null;
+          signature: string | null;
+        }>(
+          `SELECT auto_reply_enabled, emergency_stop, command_prefix, enable_group_replies, signature
+           FROM bot_personalities WHERE user_id = $1 LIMIT 1`,
+          [params.userId]
+        )
+        .catch(() => ({
+          rows: [] as Array<{
+            auto_reply_enabled: boolean;
+            emergency_stop: boolean;
+            command_prefix: string | null;
+            enable_group_replies: boolean | null;
+            signature: string | null;
+          }>,
+        })),
+      getBehaviorConfig(this.pool),
+    ]);
     if (globalFlags?.maintenanceMode && !isOwner) {
       return;
     }
@@ -3779,7 +3805,6 @@ export class WhatsAppSessionManager {
       if (moderated) return;
     }
 
-    const userSettings = await getUserBotSettings(this.pool, params.userId).catch(() => null);
     const voInfo = unwrapViewOnceInner(params.rawMessage);
     if (
       voInfo.isViewOnce &&
@@ -3911,22 +3936,6 @@ export class WhatsAppSessionManager {
     const quotedImgProbe = !rawImageBuffer ? await this.extractQuotedImageBuffer(params.sock, params.sessionId, params.rawMessage) : null;
     const editSourceBuffer = rawImageBuffer ?? quotedImgProbe?.buffer;
     const editSourceMime = rawImageMimeType ?? quotedImgProbe?.mimeType;
-    const [cfgQuickRes, behaviorQuick] = await Promise.all([
-      this.pool
-        .query<{
-          auto_reply_enabled: boolean;
-          emergency_stop: boolean;
-          command_prefix: string | null;
-          enable_group_replies: boolean | null;
-          signature: string | null;
-        }>(
-          `SELECT auto_reply_enabled, emergency_stop, command_prefix, enable_group_replies, signature
-           FROM bot_personalities WHERE user_id = $1 LIMIT 1`,
-          [params.userId]
-        )
-        .catch(() => ({ rows: [] as Array<{ auto_reply_enabled: boolean; emergency_stop: boolean; command_prefix: string | null; enable_group_replies: boolean | null; signature: string | null }> })),
-      getBehaviorConfig(this.pool),
-    ]);
     const cfgQuick = cfgQuickRes.rows[0] ?? {
       auto_reply_enabled: true,
       emergency_stop: false,
@@ -4112,8 +4121,7 @@ export class WhatsAppSessionManager {
     const showComposing = simulateHuman || liveTyping;
 
     if (showComposing) {
-      await new Promise((r) => setTimeout(r, 50));
-      await params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
+      void params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
     }
 
     let typingHeartbeat: NodeJS.Timeout | null = null;
@@ -4189,10 +4197,9 @@ export class WhatsAppSessionManager {
       const wantsVoiceReply =
         params.extracted.kind === 'media' && params.extracted.mediaKind === 'audio' && /\b(voice|audio reply|speak)\b/i.test(aiPromptText);
 
-      // Quick crisp human typing pause before starting delivery
+      // Composing indicator is already active while AI generates; deliver immediately without extra delay
       if (showComposing) {
-        await params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
-        await new Promise((r) => setTimeout(r, 180));
+        void params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
       }
 
       let sentVoiceOk = false;
@@ -4232,8 +4239,8 @@ export class WhatsAppSessionManager {
           const editKey = initialSent.key;
           let streamBroken = false;
           for (let k = 1; k < chunks.length; k++) {
-            await params.sock.sendPresenceUpdate('composing', targetJid).catch(() => {});
-            await new Promise((r) => setTimeout(r, 180));
+            void params.sock.sendPresenceUpdate('composing', targetJid).catch(() => {});
+            await new Promise((r) => setTimeout(r, 45));
             try {
               await params.sock.sendMessage(targetJid, {
                 text: chunks[k],
@@ -4269,8 +4276,8 @@ export class WhatsAppSessionManager {
         for (let i = 0; i < bubbles.length; i++) {
           const bubbleText = bubbles[i];
           if (i > 0 && simulateHuman) {
-            await params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
-            await new Promise((r) => setTimeout(r, 220));
+            void params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
+            await new Promise((r) => setTimeout(r, 60));
           }
           const { sent } = await sendWithJidFallback({ text: bubbleText });
           if (sent) this.rememberRecentMessage(params.sessionId, sent);
