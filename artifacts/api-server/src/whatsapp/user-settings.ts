@@ -3,6 +3,16 @@ import type { Pool } from 'pg';
 import { sanitizeShortText } from './behavior-store.js';
 import { publishWorkerEvent } from './ws-hub.js';
 
+export type AiSelectionMode = 'auto' | 'specific' | 'task_specific' | 'preferred_with_fallback';
+
+export interface AiLastSwitchRecord {
+  fromModel: string | null;
+  toModel: string;
+  task: string;
+  reason: string;
+  switchedAt: string;
+}
+
 export interface UserBotSettings {
   userId: string;
   commandPrefix: string;
@@ -15,6 +25,9 @@ export interface UserBotSettings {
   aiImageModel: string | null;
   aiAudioModel: string | null;
   aiVideoModel: string | null;
+  aiSelectionMode: AiSelectionMode;
+  aiTaskModels: Record<string, string>;
+  aiLastSwitch: AiLastSwitchRecord | null;
   language: string;
   responseStyle: 'concise' | 'natural' | 'detailed';
   flirtLevel: 'off' | 'subtle' | 'playful' | 'romantic';
@@ -68,6 +81,9 @@ const DEFAULT_SETTINGS_BASE: Omit<UserBotSettings, 'userId' | 'updatedAt'> = {
   aiImageModel: null,
   aiAudioModel: null,
   aiVideoModel: null,
+  aiSelectionMode: 'auto',
+  aiTaskModels: {},
+  aiLastSwitch: null,
   language: 'auto',
   responseStyle: 'natural',
   flirtLevel: 'off',
@@ -97,6 +113,49 @@ const VALID_STYLES = new Set(['concise', 'natural', 'detailed']);
 const VALID_FLIRT = new Set(['off', 'subtle', 'playful', 'romantic']);
 const VALID_GENDER = new Set(['neutral', 'female', 'male', 'custom']);
 const VALID_RECURRENCE = new Set(['none', 'daily', 'weekly']);
+const VALID_AI_MODES = new Set(['auto', 'specific', 'task_specific', 'preferred_with_fallback']);
+
+function parseTaskModelsMap(raw: unknown): Record<string, string> {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v === 'string') {
+      const cleanK = sanitizeShortText(k, 50);
+      const cleanV = sanitizeShortText(v, 140);
+      if (cleanK && cleanV && cleanV !== 'auto') out[cleanK] = cleanV;
+    }
+  }
+  return out;
+}
+
+function parseLastSwitch(raw: unknown): AiLastSwitchRecord | null {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const r = obj as Record<string, unknown>;
+  if (typeof r.toModel !== 'string' || !r.toModel.trim()) return null;
+  return {
+    fromModel: typeof r.fromModel === 'string' && r.fromModel.trim() ? r.fromModel.trim() : null,
+    toModel: r.toModel.trim(),
+    task: typeof r.task === 'string' ? r.task : 'general_chat',
+    reason: typeof r.reason === 'string' ? r.reason : 'failover',
+    switchedAt: typeof r.switchedAt === 'string' ? r.switchedAt : new Date().toISOString(),
+  };
+}
 
 function mapSettingsRow(userId: string, row?: Record<string, unknown>, personaRow?: Record<string, unknown>): UserBotSettings {
   const prefixRaw = String(row?.command_prefix || personaRow?.command_prefix || DEFAULT_SETTINGS_BASE.commandPrefix).trim();
@@ -142,6 +201,11 @@ function mapSettingsRow(userId: string, row?: Record<string, unknown>, personaRo
     aiImageModel: row?.ai_image_model ? String(row.ai_image_model) : null,
     aiAudioModel: row?.ai_audio_model ? String(row.ai_audio_model) : null,
     aiVideoModel: row?.ai_video_model ? String(row.ai_video_model) : null,
+    aiSelectionMode: VALID_AI_MODES.has(String(row?.ai_selection_mode || '').trim())
+      ? (String(row?.ai_selection_mode).trim() as AiSelectionMode)
+      : 'auto',
+    aiTaskModels: parseTaskModelsMap(row?.ai_task_models),
+    aiLastSwitch: parseLastSwitch(row?.ai_last_switch),
     language: sanitizeShortText(row?.language || personaRow?.language || 'auto', 40) || 'auto',
     responseStyle,
     flirtLevel,
@@ -279,16 +343,26 @@ export async function updateUserBotSettings(
   if (patch.aiEnabled !== undefined) next.aiEnabled = Boolean(patch.aiEnabled);
   if (patch.autoReplyEnabled !== undefined) next.autoReplyEnabled = Boolean(patch.autoReplyEnabled);
   if (patch.aiModel !== undefined) {
-    next.aiModel = patch.aiModel ? sanitizeShortText(patch.aiModel, 120) || null : null;
+    next.aiModel = patch.aiModel ? sanitizeShortText(patch.aiModel, 140) || null : null;
   }
   if (patch.aiImageModel !== undefined) {
-    next.aiImageModel = patch.aiImageModel ? sanitizeShortText(patch.aiImageModel, 120) || null : null;
+    next.aiImageModel = patch.aiImageModel ? sanitizeShortText(patch.aiImageModel, 140) || null : null;
   }
   if (patch.aiAudioModel !== undefined) {
-    next.aiAudioModel = patch.aiAudioModel ? sanitizeShortText(patch.aiAudioModel, 120) || null : null;
+    next.aiAudioModel = patch.aiAudioModel ? sanitizeShortText(patch.aiAudioModel, 140) || null : null;
   }
   if (patch.aiVideoModel !== undefined) {
-    next.aiVideoModel = patch.aiVideoModel ? sanitizeShortText(patch.aiVideoModel, 120) || null : null;
+    next.aiVideoModel = patch.aiVideoModel ? sanitizeShortText(patch.aiVideoModel, 140) || null : null;
+  }
+  if (patch.aiSelectionMode !== undefined) {
+    const mode = String(patch.aiSelectionMode).trim();
+    if (!VALID_AI_MODES.has(mode)) {
+      return { ok: false, error: 'aiSelectionMode must be auto, specific, task_specific, or preferred_with_fallback.' };
+    }
+    next.aiSelectionMode = mode as AiSelectionMode;
+  }
+  if (patch.aiTaskModels !== undefined) {
+    next.aiTaskModels = parseTaskModelsMap(patch.aiTaskModels);
   }
   if (patch.language !== undefined) {
     next.language = sanitizeShortText(patch.language, 40) || 'auto';
@@ -358,13 +432,13 @@ export async function updateUserBotSettings(
   const res = await pool.query<Record<string, unknown>>(
     `INSERT INTO bot_user_settings (
        user_id, command_prefix, bot_mode, menu_style, owner_name, ai_enabled, auto_reply_enabled,
-       ai_model, ai_image_model, ai_audio_model, ai_video_model, language,
+       ai_model, ai_image_model, ai_audio_model, ai_video_model, ai_selection_mode, ai_task_models, language,
        response_style, flirt_level, persona_gender, persona_age, persona_vibe, memory_enabled,
        group_management_enabled, welcome_enabled, welcome_message, goodbye_enabled, goodbye_message,
        anti_link_enabled, anti_spam_enabled, anti_delete_enabled, view_once_enabled, view_once_auto_save,
        max_warnings, status_viewer_enabled, media_tools_enabled, scheduling_enabled, utilities_enabled, updated_at
      )
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,NOW())
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,NOW())
      ON CONFLICT (user_id) DO UPDATE SET
        command_prefix = EXCLUDED.command_prefix,
        bot_mode = EXCLUDED.bot_mode,
@@ -376,6 +450,8 @@ export async function updateUserBotSettings(
        ai_image_model = EXCLUDED.ai_image_model,
        ai_audio_model = EXCLUDED.ai_audio_model,
        ai_video_model = EXCLUDED.ai_video_model,
+       ai_selection_mode = EXCLUDED.ai_selection_mode,
+       ai_task_models = EXCLUDED.ai_task_models,
        language = EXCLUDED.language,
        response_style = EXCLUDED.response_style,
        flirt_level = EXCLUDED.flirt_level,
@@ -412,6 +488,8 @@ export async function updateUserBotSettings(
       next.aiImageModel,
       next.aiAudioModel,
       next.aiVideoModel,
+      next.aiSelectionMode,
+      JSON.stringify(next.aiTaskModels || {}),
       next.language,
       next.responseStyle,
       next.flirtLevel,

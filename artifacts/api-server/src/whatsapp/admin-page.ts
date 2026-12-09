@@ -1477,6 +1477,39 @@ const sharedStyles = `  <style>
       background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.03), transparent);
     }
 
+    .key-dropzone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 18px 16px;
+      border: 1.5px dashed var(--border-strong);
+      border-radius: 12px;
+      background: var(--surface-inset);
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 140ms ease, background 140ms ease;
+      margin-bottom: 12px;
+    }
+    .key-dropzone:hover, .key-dropzone.dragover {
+      border-color: #10b981;
+      background: rgba(16, 185, 129, 0.06);
+    }
+    .key-dropzone-title { font-size: 14px; font-weight: 650; color: var(--text); }
+    .key-dropzone-sub { font-size: 12.5px; color: var(--text-muted); line-height: 1.45; }
+    .key-upload-results {
+      margin-top: 10px;
+      margin-bottom: 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-inset);
+      max-height: 220px;
+      overflow-y: auto;
+      display: none;
+    }
+    .key-upload-results.show { display: block; }
+
     .footer-note {
       margin-top: 24px;
       padding-top: 14px;
@@ -1518,6 +1551,46 @@ const sharedStyles = `  <style>
     @media (prefers-reduced-motion: reduce) {
       .section-view, .toast-item { animation: none; }
       .btn-spinner { animation-duration: 1.5s; }
+    }
+    .ai-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      background: rgba(148, 163, 184, 0.14);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .ai-badge.ok { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+    .ai-badge.warn { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
+    .ai-badge.err { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .ai-badge.accent { background: rgba(59, 130, 246, 0.18); color: #93c5fd; }
+    .task-matrix-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 10px;
+    }
+    .task-matrix-card {
+      padding: 11px 13px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-inset);
+      display: grid;
+      gap: 4px;
+    }
+    .task-matrix-title { font-size: 13px; font-weight: 700; color: var(--text); }
+    .task-matrix-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
+    .task-matrix-top { font-size: 12px; font-family: var(--font-mono); color: #34d399; overflow-wrap: anywhere; }
+    @media (max-width: 959px) {
+      .task-matrix-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 540px) {
+      .task-matrix-grid { grid-template-columns: 1fr; }
     }
   </style>`;
 
@@ -2324,10 +2397,223 @@ ${sharedStyles}
           <div class="view-header">
             <div>
               <h1>AI Models &amp; API Keys</h1>
-              <p class="view-sub">Add your AI keys (OpenRouter, OpenAI, Gemini, etc.). If #1 is busy or out of credits, #2 takes over automatically.</p>
+              <p class="view-sub">Live OpenRouter free-model discovery, self-testing engine, quota protection, and API key failover.</p>
             </div>
             <div class="view-actions">
+              <button id="ai-ctrl-sync-btn" class="btn-sm" type="button">Refresh OpenRouter Catalogue</button>
+              <button id="ai-ctrl-test-due-btn" class="btn-sm" type="button">Run Due Tests</button>
               <button id="new-provider" class="btn-sm btn-primary" type="button">+ Add AI Model</button>
+            </div>
+          </div>
+
+          <div class="panel" aria-label="OpenRouter AI Control Center">
+            <div class="panel-head">
+              <div>
+                <h2>OpenRouter AI Control Center</h2>
+                <p class="panel-copy">Live catalogue verification against OpenRouter pricing &amp; modalities, strict paid-usage shield, and per-task automatic failover.</p>
+              </div>
+              <span id="ai-ctrl-shield-pill" class="ai-badge ok">FREE ONLY: ON</span>
+            </div>
+
+            <div class="kpi-grid" aria-label="OpenRouter discovery and quota metrics">
+              <div class="kpi-cell">
+                <span class="kpi-label">Free Verified Models</span>
+                <strong id="ai-kpi-free" class="kpi-val">—</strong>
+                <span id="ai-kpi-free-sub" class="kpi-sub">Checking live catalogue…</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Model Health Pool</span>
+                <strong id="ai-kpi-healthy" class="kpi-val">—</strong>
+                <span id="ai-kpi-healthy-sub" class="kpi-sub">Verified via real probes</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">OpenRouter Free Quota</span>
+                <strong id="ai-kpi-quota" class="kpi-val">—</strong>
+                <span id="ai-kpi-quota-sub" class="kpi-sub">Checking /api/v1/key…</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Rate &amp; Sync Timing</span>
+                <strong id="ai-kpi-rpm" class="kpi-val">—</strong>
+                <span id="ai-kpi-rpm-sub" class="kpi-sub">Scheduler active</span>
+              </div>
+            </div>
+
+            <div id="ai-ctrl-quota-banner" class="logs-summary">
+              <strong>Quota Guard Active:</strong> Checking OpenRouter live account quota…
+            </div>
+
+            <div class="switch-grid" style="margin-bottom:14px">
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>FREE ONLY (Block All Paid Models)</span><span id="ctrl-free-only-badge" class="switch-state on">ON</span></div>
+                  <div class="switch-desc">Strictly allows only OpenRouter models verified at $0 pricing &amp; free variants. Paid providers are blocked.</div>
+                </div>
+                <label class="switch-control" aria-label="Free Only Mode"><input id="ctrl-free-only" type="checkbox" checked><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>Automatic Task AI Selection</span><span id="ctrl-auto-select-badge" class="switch-state on">ON</span></div>
+                  <div class="switch-desc">Automatically detects each message task and ranks verified free models with instant failover.</div>
+                </div>
+                <label class="switch-control" aria-label="Auto Select Enabled"><input id="ctrl-auto-select" type="checkbox" checked><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>Allow openrouter/free Smart Router</span><span id="ctrl-free-router-badge" class="switch-state on">ON</span></div>
+                  <div class="switch-desc">Include OpenRouter's free router in fallback pools when direct models are rate-limited.</div>
+                </div>
+                <label class="switch-control" aria-label="Allow openrouter/free"><input id="ctrl-free-router" type="checkbox" checked><span class="switch-track"></span></label>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="ctrl-test-freq">Self-Test Check Frequency</label>
+                <select id="ctrl-test-freq">
+                  <option value="15">Every 15 minutes (only if quota allows)</option>
+                  <option value="60">Every 1 hour</option>
+                  <option value="360" selected>Every 6 hours (Recommended)</option>
+                  <option value="720">Every 12 hours</option>
+                  <option value="1440">Every 24 hours</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="ctrl-max-probes">Max Probes Per Cycle</label>
+                <select id="ctrl-max-probes">
+                  <option value="1">1 model per cycle (Ultra conservative)</option>
+                  <option value="2">2 models per cycle</option>
+                  <option value="3" selected>3 models per cycle (Recommended)</option>
+                  <option value="5">5 models per cycle</option>
+                  <option value="8">8 models per cycle</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label for="ctrl-preferred-model">Admin Preferred Chat Model (Ranked First Before Failover)</label>
+                <select id="ctrl-preferred-model">
+                  <option value="">Auto Rank by Health, Latency &amp; Task Fit</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="actions">
+              <button id="ctrl-save-btn" class="btn-primary" type="button">Save AI Control Settings</button>
+              <button id="ctrl-quota-btn" type="button">Refresh Live Quota</button>
+            </div>
+            <div id="ai-ctrl-notice" class="notice" role="status" aria-live="polite"></div>
+
+            <details class="doc-details">
+              <summary><span>Automatic Task Selector Matrix (All 13 Capabilities)</span><span>Expand ▾</span></summary>
+              <div id="ai-ctrl-task-grid" class="task-matrix-grid"></div>
+            </details>
+
+            <div class="divider"></div>
+
+            <div class="panel-head" style="margin-bottom:10px">
+              <div>
+                <h2 style="font-size:15.5px">Live OpenRouter Model Registry</h2>
+                <p class="panel-copy">Every candidate verified against live OpenRouter endpoints, pricing, modalities, and contract tests.</p>
+              </div>
+              <span id="ai-ctrl-reg-count" class="meta-inline">0 models</span>
+            </div>
+
+            <div class="table-toolbar">
+              <div class="segmented" id="ai-ctrl-filter-bar" role="tablist" aria-label="Filter OpenRouter models">
+                <button type="button" class="active" data-ai-filter="free_verified">Free Verified</button>
+                <button type="button" data-ai-filter="initial25">Initial 25</button>
+                <button type="button" data-ai-filter="healthy">Healthy</button>
+                <button type="button" data-ai-filter="degraded">Degraded</button>
+                <button type="button" data-ai-filter="unavailable">Expired / Paid</button>
+                <button type="button" data-ai-filter="all">All</button>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <select id="ai-ctrl-contract-filter" aria-label="Filter by API contract" style="min-width:165px">
+                  <option value="all">All Contracts</option>
+                  <option value="chat">Text Chat</option>
+                  <option value="vision_chat">Vision Chat</option>
+                  <option value="video_chat">Video Chat</option>
+                  <option value="audio_chat">Audio Chat</option>
+                  <option value="toolcall">Tool Calling</option>
+                  <option value="transcription">Transcription</option>
+                  <option value="tts">Text-to-Speech</option>
+                  <option value="decision">Decision Router</option>
+                  <option value="embeddings">Embeddings</option>
+                  <option value="rerank">Reranking</option>
+                </select>
+                <input id="ai-ctrl-search" class="table-search" type="search" placeholder="Search model ID or provider…">
+              </div>
+            </div>
+
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Model &amp; Provider</th>
+                    <th>Contract &amp; Modalities</th>
+                    <th>Pricing Shield</th>
+                    <th>Live Status &amp; Latency</th>
+                    <th class="th-right">Admin Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-ctrl-registry-tbody">
+                  <tr><td colspan="5" style="text-align:center;padding:22px;color:var(--text-muted)">Loading live OpenRouter registry…</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <details class="doc-details">
+              <summary><span>Self-Test History &amp; Failures (<span id="ai-ctrl-hist-count">0</span>)</span><span>Expand ▾</span></summary>
+              <div id="ai-ctrl-history-list" class="logs-list" style="max-height:320px"></div>
+            </details>
+
+            <details class="doc-details">
+              <summary><span>Catalogue Change Audit Log (<span id="ai-ctrl-audit-count">0</span>)</span><span>Expand ▾</span></summary>
+              <div id="ai-ctrl-audit-list" class="logs-list" style="max-height:320px"></div>
+            </details>
+          </div>
+
+          <div class="panel" aria-label="OpenRouter API Key Pool and Bulk Upload">
+            <div class="panel-head">
+              <div>
+                <h2>OpenRouter Key Pool &amp; Bulk .txt Upload</h2>
+                <p class="panel-copy">Upload a <code>.txt</code> file (10+ keys at once) or paste new OpenRouter keys. Every key autosaves encrypted on the server and runs a 0-credit verification check (never spends credits or triggers chat quota exceeded).</p>
+              </div>
+              <span id="ai-keys-pool-pill" class="ai-badge ok">0 Active Keys</span>
+            </div>
+
+            <label id="ai-keys-dropzone" class="key-dropzone" for="ai-keys-file-input">
+              <input id="ai-keys-file-input" type="file" accept=".txt,text/plain" style="display:none">
+              <span class="key-dropzone-title">Drop a .txt file of OpenRouter keys here, or click to browse</span>
+              <span class="key-dropzone-sub">Supports 1–25 keys per upload (one <code>sk-or-v1-...</code> per line, or <code>Label | sk-or-v1-...</code>). Autosaves &amp; tests every key immediately using 0 credits.</span>
+            </label>
+
+            <div class="form-grid">
+              <div class="field full">
+                <label for="ai-keys-paste-input">Or Paste New OpenRouter Keys (1 or up to 25 keys, one per line)</label>
+                <textarea id="ai-keys-paste-input" rows="3" autocomplete="off" spellcheck="false" placeholder="sk-or-v1-...&#10;Key 2 | sk-or-v1-..."></textarea>
+              </div>
+            </div>
+
+            <div class="actions">
+              <button id="ai-keys-save-btn" class="btn-primary" type="button">Save &amp; Test Keys (0 Credits)</button>
+              <button id="ai-keys-test-all-btn" type="button">Re-Check All Keys (0 Credits)</button>
+            </div>
+            <div id="ai-keys-notice" class="notice" role="status" aria-live="polite"></div>
+            <div id="ai-keys-upload-results" class="key-upload-results" aria-live="polite"></div>
+
+            <div class="table-wrap" style="margin-top:12px">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Key Label &amp; Masked ID</th>
+                    <th>Status</th>
+                    <th>Quota &amp; Tier (0-Credit Check)</th>
+                    <th class="th-right">Pool Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-keys-tbody">
+                  <tr><td colspan="4" style="text-align:center;padding:18px;color:var(--text-muted)">Loading OpenRouter key pool…</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
 
@@ -3090,6 +3376,11 @@ ${sharedStyles}
               <select id="settings-user-select" aria-label="Select user for settings" style="min-width:210px"></select>
             </div>
 
+            <div id="us-ai-switch-banner" class="notice" role="status" aria-live="polite" style="margin-bottom:14px"></div>
+            <div id="us-ai-summary-note" class="logs-summary" style="margin-bottom:14px">
+              <strong>Protected Free AI Pool:</strong> Automatically picks the best available free assistant for each message.
+            </div>
+
             <form id="user-settings-form">
               <div class="form-grid">
                 <div class="field">
@@ -3099,6 +3390,15 @@ ${sharedStyles}
                     <option value="!">! (bang — e.g. !menu, !help)</option>
                     <option value="/">/ (slash)</option>
                     <option value="#"># (hash)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="us-ai-mode">AI Selection Experience</label>
+                  <select id="us-ai-mode">
+                    <option value="auto">Auto AI (Recommended — Best Free Assistant Per Task)</option>
+                    <option value="preferred_with_fallback">Preferred Model + Automatic Failover</option>
+                    <option value="task_specific">Task-Specific Preferences</option>
+                    <option value="specific">Pinned Favorite Model</option>
                   </select>
                 </div>
                 <div class="field">
@@ -3991,11 +4291,10 @@ ${sharedPwaScript}
     }
 
     function formatKeyPreview(provider) {
-      if (provider.apiKey && provider.apiKey.length > 10) {
-        return "Key: " + provider.apiKey.slice(0, 8) + "…" + provider.apiKey.slice(-4);
+      if (provider.maskedKey) {
+        return "Key: " + provider.maskedKey;
       }
-      if (provider.apiKey) return "Key: " + provider.apiKey;
-      if (provider.hasApiKey) return "Key saved in Neon";
+      if (provider.hasApiKey) return "Key encrypted in Neon";
       return "No key yet";
     }
 
@@ -4016,15 +4315,14 @@ ${sharedPwaScript}
       clearNotice("provider-notice");
       try {
         const useLiveForm = Boolean(providerObj && providerObj.id === editingProviderId);
+        const typedKey = $("provider-key").value.trim();
         const body = providerObj
           ? {
               id: providerObj.id,
               ...(useLiveForm && providerDraftDirty ? currentProviderFormValues() : {}),
-              apiKey: useLiveForm
-                ? ($("provider-key").value || providerObj.apiKey || "")
-                : (providerObj.apiKey || ""),
+              ...(useLiveForm && typedKey ? { apiKey: typedKey } : {}),
             }
-          : { ...currentProviderFormValues(), apiKey: $("provider-key").value };
+          : { ...currentProviderFormValues(), ...(typedKey ? { apiKey: typedKey } : {}) };
         const data = await api("/admin/api/providers/test", { method: "POST", body });
         const targetId = providerObj ? providerObj.id : editingProviderId;
         if (targetId) providerTestResults.set(targetId, data);
@@ -4308,13 +4606,13 @@ ${sharedPwaScript}
 
       $("provider-key").required = false;
       $("provider-key").placeholder = provider
-        ? (provider.hasApiKey ? "Saved key shown here (paste to replace)" : "Paste API key to activate this worker")
-        : "Paste API key now or leave blank for later";
+        ? (provider.hasApiKey ? "Encrypted key on server (leave blank to keep)" : "Paste API key to activate this worker")
+        : "Paste API key now or leave blank to inherit";
       $("provider-key-help").textContent = provider
-        ? (provider.hasApiKey ? "Saved key is shown above while signed in." : "No key saved yet. Paste an API key whenever ready.")
-        : "Optional when creating: add names/models first, then paste keys later.";
+        ? (provider.hasApiKey ? ("Encrypted on server (" + (provider.maskedKey || "saved") + "). Never sent back to browser.") : "No key saved yet. Paste an API key whenever ready.")
+        : "Optional when creating: add names/models first, or reuse existing key on server.";
       $("provider-key-note").textContent = provider
-        ? (provider.hasApiKey ? "Key configured and active. Edits auto-save every 2s." : "Waiting for API key (skipped safely in live replies until added).")
+        ? (provider.hasApiKey ? "Key encrypted and active on server. Edits auto-save every 2s." : "Waiting for API key (skipped safely in live replies until added).")
         : "Drafting new AI worker. Non-secret fields auto-save locally every 2s.";
       $("save-provider").textContent = provider ? "Save Changes" : "Add AI Worker";
     }
@@ -4332,7 +4630,7 @@ ${sharedPwaScript}
         $("provider-model").value = provider.defaultModel;
         $("provider-priority").value = String(provider.priority);
         $("provider-enabled").checked = Boolean(provider.enabled);
-        if (clearDirty !== false) $("provider-key").value = provider.apiKey || "";
+        if (clearDirty !== false) $("provider-key").value = "";
         lastSyncedSignature = providerSignature(provider);
       } else if (cloneSource) {
         $("provider-name").value = nextUniqueProviderName(cloneSource.name);
@@ -4399,7 +4697,7 @@ ${sharedPwaScript}
         defaultModel: item.defaultModel,
         priority: item.priority,
         enabled: item.enabled,
-        apiKey: keyStr || (existingSaved ? existingSaved.apiKey || "" : ""),
+        maskedKey: keyStr ? "pending sync" : (existingSaved ? existingSaved.maskedKey || "" : ""),
         hasApiKey: Boolean(keyStr) || Boolean(existingSaved && existingSaved.hasApiKey)
       };
       const idx = providers.findIndex((p) => p.id === optimistic.id);
@@ -4475,9 +4773,7 @@ ${sharedPwaScript}
 
       const values = currentProviderFormValues();
       const rawKey = $("provider-key").value;
-      const currentSaved = providers.find((p) => p.id === editingProviderId);
-      const savedKey = currentSaved ? (currentSaved.apiKey || "") : "";
-      const keyChanged = rawKey.trim() !== savedKey.trim();
+      const keyChanged = rawKey.trim().length > 0;
       const sig = providerSignature(values);
       if (sig === lastSyncedSignature && !keyChanged) {
         providerDraftDirty = false;
@@ -4873,9 +5169,6 @@ ${sharedPwaScript}
         renderProviderSelect(selected ? selected.id : null);
 
         if (providerDraftDirty) {
-          if (selected && selected.id === editingProviderId && !$("provider-key").value && selected.apiKey) {
-            $("provider-key").value = selected.apiKey;
-          }
           renderProviderCards(editingProviderId);
           return;
         }
@@ -5106,9 +5399,31 @@ ${sharedPwaScript}
       }
     }
 
-    function applyUserSettingsToForm(s) {
+    function applyUserSettingsToForm(s, aiSummary) {
       if (!s) return;
       if ($("us-prefix")) $("us-prefix").value = s.commandPrefix || ".";
+      if ($("us-ai-mode")) $("us-ai-mode").value = s.aiSelectionMode || "auto";
+      if ($("us-ai-switch-banner")) {
+        if (aiSummary && aiSummary.lastSwitchBanner) {
+          $("us-ai-switch-banner").textContent = aiSummary.lastSwitchBanner;
+          $("us-ai-switch-banner").className = "notice visible";
+        } else {
+          $("us-ai-switch-banner").textContent = "";
+          $("us-ai-switch-banner").className = "notice";
+        }
+      }
+      if ($("us-ai-summary-note")) {
+        $("us-ai-summary-note").replaceChildren();
+        const strong = document.createElement("strong");
+        strong.textContent = (aiSummary && aiSummary.modeLabel ? aiSummary.modeLabel : "Auto AI (Recommended)") + ": ";
+        $("us-ai-summary-note").append(
+          strong,
+          document.createTextNode(
+            (aiSummary && aiSummary.activeSummary) ||
+              "Automatically picks the best verified free AI assistant for each message."
+          )
+        );
+      }
       if ($("us-model")) $("us-model").value = s.aiModel || "";
       if ($("us-model-select")) {
         const val = s.aiModel || "";
@@ -5157,7 +5472,7 @@ ${sharedPwaScript}
       if (navigator.onLine === false || !userId) return;
       try {
         const res = await api("/admin/api/settings?userId=" + encodeURIComponent(userId));
-        if (res.settings) applyUserSettingsToForm(res.settings);
+        if (res.settings) applyUserSettingsToForm(res.settings, res.aiSummary || null);
       } catch {}
     }
 
@@ -6101,6 +6416,7 @@ ${sharedPwaScript}
             body: {
               userId: selectedSettingsUserId,
               commandPrefix: $("us-prefix").value,
+              aiSelectionMode: $("us-ai-mode") ? $("us-ai-mode").value : "auto",
               aiModel: $("us-model").value.trim() || null,
               aiImageModel: $("us-image-model") ? ($("us-image-model").value.trim() || null) : null,
               aiAudioModel: $("us-audio-model") ? ($("us-audio-model").value.trim() || null) : null,
@@ -6128,7 +6444,7 @@ ${sharedPwaScript}
               goodbyeMessage: $("us-goodbye-msg").value.trim() || null
             }
           });
-          if (res.settings) applyUserSettingsToForm(res.settings);
+          if (res.settings) applyUserSettingsToForm(res.settings, res.aiSummary || null);
           notice("user-settings-notice", "User settings saved.", false);
           showToast("Saved user settings", false);
         } catch (err) {
@@ -7206,7 +7522,7 @@ ${sharedPwaScript}
         const body = { ...values, apiKey, reuseExistingKey: reuseKey };
         if (!values.id || String(values.id).startsWith("pending_")) delete body.id;
         const data = await api("/admin/api/providers/save", { method: "POST", body });
-        $("provider-key").value = data.provider.apiKey || apiKey;
+        $("provider-key").value = "";
         inMemoryPendingKeys.delete("__active_key__");
         providerDraftDirty = false;
         lastSyncedSignature = providerSignature(data.provider);
@@ -7355,6 +7671,766 @@ ${sharedPwaScript}
     window.addEventListener("pagehide", () => persistDraftToLocal(true));
     window.addEventListener("beforeunload", () => persistDraftToLocal(true));
 
+    let aiCtrlState = null;
+    let aiCtrlFilter = "free_verified";
+
+    function aiStatusBadgeClass(status) {
+      const s = String(status || "");
+      if (s === "HEALTHY") return "ok";
+      if (s === "AVAILABLE" || s === "TESTING") return "accent";
+      if (s === "DEGRADED" || s === "RATE_LIMITED" || s === "TEMPORARILY_UNAVAILABLE") return "warn";
+      return "err";
+    }
+
+    function syncAiCtrlToggleBadges() {
+      const pairs = [
+        ["ctrl-free-only", "ctrl-free-only-badge"],
+        ["ctrl-auto-select", "ctrl-auto-select-badge"],
+        ["ctrl-free-router", "ctrl-free-router-badge"]
+      ];
+      for (const [inputId, badgeId] of pairs) {
+        const el = $(inputId);
+        const bg = $(badgeId);
+        if (!el || !bg) continue;
+        const on = Boolean(el.checked);
+        bg.textContent = on ? "ON" : "OFF";
+        bg.className = "switch-state" + (on ? " on" : "");
+      }
+    }
+
+    function renderAiControlState(state) {
+      if (!state) return;
+      aiCtrlState = state;
+      const cfg = state.config || {};
+      const quota = state.quota || {};
+      const counts = state.summaryCounts || {};
+
+      if ($("ctrl-free-only")) $("ctrl-free-only").checked = cfg.freeOnlyMode !== false;
+      if ($("ctrl-auto-select")) $("ctrl-auto-select").checked = cfg.autoSelectEnabled !== false;
+      if ($("ctrl-free-router")) $("ctrl-free-router").checked = cfg.useOpenRouterFreeRouter !== false;
+      if ($("ctrl-test-freq")) $("ctrl-test-freq").value = String(cfg.testFrequencyMinutes || 360);
+      if ($("ctrl-max-probes")) $("ctrl-max-probes").value = String(cfg.maxTestsPerCycle || 3);
+      syncAiCtrlToggleBadges();
+
+      const shieldPill = $("ai-ctrl-shield-pill");
+      if (shieldPill) {
+        shieldPill.textContent = cfg.freeOnlyMode !== false ? "FREE ONLY: ON" : "PAID ALLOWED (ADMIN)";
+        shieldPill.className = "ai-badge " + (cfg.freeOnlyMode !== false ? "ok" : "warn");
+      }
+
+      if ($("ai-kpi-free")) {
+        $("ai-kpi-free").textContent = String(counts.freeVerified || 0) + " / " + String(counts.total || 0);
+      }
+      if ($("ai-kpi-free-sub")) {
+        $("ai-kpi-free-sub").textContent =
+          String(counts.initialCandidatesPresent || 0) + "/" + String(counts.initialCandidatesTotal || 25) + " initial candidates listed";
+      }
+      if ($("ai-kpi-healthy")) {
+        $("ai-kpi-healthy").textContent = String(counts.healthy || 0) + " healthy";
+      }
+      if ($("ai-kpi-healthy-sub")) {
+        $("ai-kpi-healthy-sub").textContent =
+          String(counts.available || 0) + " ready · " + String(counts.degraded || 0) + " degraded · " + String(counts.unavailable || 0) + " inactive";
+      }
+      if ($("ai-kpi-quota")) {
+        const rem = quota.dailyRemaining;
+        const lim = quota.dailyLimit;
+        $("ai-kpi-quota").textContent =
+          rem !== null && rem !== undefined
+            ? (String(rem) + (lim ? " / " + String(lim) : "") + " left")
+            : (quota.hasKey ? "Active" : "No Key");
+      }
+      if ($("ai-kpi-quota-sub")) {
+        const usedTxt = quota.dailyUsed !== null && quota.dailyUsed !== undefined ? ("Used: " + quota.dailyUsed + " today") : "Daily usage unknown";
+        $("ai-kpi-quota-sub").textContent = usedTxt + (quota.keyLabel ? (" · " + quota.keyLabel) : "");
+      }
+      if ($("ai-kpi-rpm")) {
+        $("ai-kpi-rpm").textContent = String(quota.rpmUsed || 0) + " / " + String(quota.rpmLimit || 20) + " RPM";
+      }
+      if ($("ai-kpi-rpm-sub")) {
+        $("ai-kpi-rpm-sub").textContent = cfg.lastCatalogSyncAt
+          ? ("Synced " + formatRelative(cfg.lastCatalogSyncAt))
+          : "Not synced yet";
+      }
+
+      const banner = $("ai-ctrl-quota-banner");
+      if (banner) {
+        banner.replaceChildren();
+        const strong = document.createElement("strong");
+        if (quota.pausedTestingReason) {
+          banner.className = "logs-summary waiting";
+          strong.textContent = "Self-Testing Paused to Save Quota: ";
+          banner.append(strong, document.createTextNode(quota.pausedTestingReason));
+        } else if (quota.lastError) {
+          banner.className = "logs-summary waiting";
+          strong.textContent = "Quota Check Notice: ";
+          banner.append(strong, document.createTextNode(quota.lastError));
+        } else {
+          banner.className = "logs-summary";
+          strong.textContent = cfg.freeOnlyMode !== false ? "Paid-Usage Shield Active: " : "Paid Models Enabled by Admin: ";
+          banner.append(
+            strong,
+            document.createTextNode(
+              cfg.freeOnlyMode !== false
+                ? "All paid models & providers are blocked. Only verified $0 OpenRouter models run."
+                : "Paid fallback is currently allowed by administrator override."
+            )
+          );
+        }
+      }
+
+      const prefSel = $("ctrl-preferred-model");
+      if (prefSel) {
+        prefSel.replaceChildren();
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "";
+        autoOpt.textContent = "Auto Rank by Health, Latency & Task Fit";
+        prefSel.append(autoOpt);
+        const freeModels = (state.models || []).filter((m) => m.freeVerified && m.status !== "EXPIRED_REMOVED");
+        for (const m of freeModels) {
+          const opt = document.createElement("option");
+          opt.value = m.modelId;
+          opt.textContent = m.displayName + " (" + m.modelId + ")";
+          prefSel.append(opt);
+        }
+        prefSel.value = cfg.preferredModelId || "";
+      }
+
+      const taskGrid = $("ai-ctrl-task-grid");
+      if (taskGrid) {
+        taskGrid.replaceChildren();
+        for (const tc of state.taskCandidates || []) {
+          const card = document.createElement("div");
+          card.className = "task-matrix-card";
+          const tTitle = document.createElement("div");
+          tTitle.className = "task-matrix-title";
+          tTitle.textContent = tc.title + " (" + tc.candidateCount + ")";
+          const tSub = document.createElement("div");
+          tSub.className = "task-matrix-sub";
+          tSub.textContent = tc.subtitle;
+          const tTop = document.createElement("div");
+          tTop.className = "task-matrix-top";
+          tTop.textContent = tc.topModelId ? ("#1: " + tc.topModelId + " [" + tc.topModelStatus + "]") : "No eligible free model";
+          card.append(tTitle, tSub, tTop);
+          taskGrid.append(card);
+        }
+      }
+
+      renderAiKeyPool(state.keyPool || [], state.keySummary || null);
+      renderAiRegistryTable();
+      renderAiHistoryAndAudit();
+    }
+
+    function renderAiKeyPool(keys, summary) {
+      const pill = $("ai-keys-pool-pill");
+      if (pill) {
+        const active = summary ? Number(summary.activeKeys || 0) : (Array.isArray(keys) ? keys.filter((k) => k.status === "ACTIVE" && k.enabled).length : 0);
+        const total = summary ? Number(summary.totalKeys || 0) : (Array.isArray(keys) ? keys.length : 0);
+        const rem = summary ? Number(summary.combinedDailyRemaining || 0) : 0;
+        pill.textContent = String(active) + "/" + String(total) + " Active" + (rem > 0 ? (" · " + rem + " reqs left") : "");
+        pill.className = "ai-badge " + (active > 0 ? "ok" : total > 0 ? "warn" : "bad");
+      }
+
+      const tbody = $("ai-keys-tbody");
+      if (!tbody) return;
+      tbody.replaceChildren();
+      const list = Array.isArray(keys) ? keys : [];
+      if (!list.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.style.textAlign = "center";
+        td.style.padding = "18px";
+        td.style.color = "var(--text-muted)";
+        td.textContent = "No OpenRouter keys in pool yet. Upload a .txt file or paste keys above to autosave and verify with 0 credits.";
+        tr.append(td);
+        tbody.append(tr);
+        return;
+      }
+
+      for (const k of list) {
+        const tr = document.createElement("tr");
+
+        const tdMain = document.createElement("td");
+        const lbl = document.createElement("div");
+        lbl.style.fontWeight = "600";
+        lbl.style.color = "var(--text)";
+        lbl.textContent = k.label || "OpenRouter Key";
+        const masked = document.createElement("div");
+        masked.className = "mono";
+        masked.style.fontSize = "12px";
+        masked.style.color = "var(--text-muted)";
+        masked.textContent = (k.maskedKey || "sk-or-...") + " · Priority " + String(k.priority ?? 10);
+        tdMain.append(lbl, masked);
+
+        const tdStatus = document.createElement("td");
+        const stBadge = document.createElement("span");
+        const st = String(k.status || "UNTESTED");
+        stBadge.className = "ai-badge " + (st === "ACTIVE" ? "ok" : (st === "UNTESTED" || st === "RATE_LIMITED" || st === "QUOTA_EXHAUSTED") ? "warn" : "bad");
+        stBadge.textContent = st;
+        tdStatus.append(stBadge);
+        if (!k.enabled) {
+          const dis = document.createElement("div");
+          dis.style.fontSize = "11.5px";
+          dis.style.color = "var(--text-dim)";
+          dis.style.marginTop = "4px";
+          dis.textContent = "Paused by admin";
+          tdStatus.append(dis);
+        }
+
+        const tdQuota = document.createElement("td");
+        const qMain = document.createElement("div");
+        qMain.style.fontSize = "12.5px";
+        qMain.style.color = "var(--text-secondary)";
+        if (k.dailyRemaining !== null && k.dailyRemaining !== undefined) {
+          qMain.textContent = (k.isFreeTier ? "Free Tier · " : "Paid Tier · ") + String(k.dailyRemaining) + (k.dailyLimit ? ("/" + String(k.dailyLimit)) : "") + " free reqs left today";
+        } else if (k.limitRemaining !== null && k.limitRemaining !== undefined) {
+          qMain.textContent = (k.isFreeTier ? "Free Tier · $" : "Paid Tier · $") + Number(k.limitRemaining).toFixed(4) + " limit left";
+        } else {
+          qMain.textContent = k.isFreeTier ? "Free Tier (0-credit check ready)" : "Paid / Custom Limit";
+        }
+        const qSub = document.createElement("div");
+        qSub.style.fontSize = "11.5px";
+        qSub.style.color = st === "INVALID" || st === "QUOTA_EXHAUSTED" ? "#fbbf24" : "var(--text-dim)";
+        qSub.textContent = k.lastError ? k.lastError : (k.lastCheckedAt ? ("Verified " + formatRelative(k.lastCheckedAt)) : "Not verified yet");
+        tdQuota.append(qMain, qSub);
+
+        const tdAct = document.createElement("td");
+        tdAct.className = "td-right";
+        const actWrap = document.createElement("div");
+        actWrap.style.display = "inline-flex";
+        actWrap.style.gap = "6px";
+        actWrap.style.flexWrap = "wrap";
+        actWrap.style.justifyContent = "flex-end";
+
+        const btnTest = document.createElement("button");
+        btnTest.type = "button";
+        btnTest.className = "btn-sm";
+        btnTest.textContent = "Test (0 Cr)";
+        btnTest.addEventListener("click", async () => {
+          setButtonLoading(btnTest, true, "…");
+          try {
+            const res = await api("/admin/api/ai-control/keys/test", { method: "POST", body: { id: k.id } });
+            const msg = (res.check && res.check.message) ? res.check.message : (res.ok ? "Key active (0 credits spent)" : "Key check failed");
+            showToast(msg, res.check && res.check.status === "INVALID");
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Key test failed", true);
+          } finally {
+            setButtonLoading(btnTest, false, null, "Test (0 Cr)");
+          }
+        });
+
+        const btnToggle = document.createElement("button");
+        btnToggle.type = "button";
+        btnToggle.className = "btn-sm btn-ghost";
+        btnToggle.textContent = k.enabled ? "Pause" : "Enable";
+        btnToggle.addEventListener("click", async () => {
+          try {
+            await api("/admin/api/ai-control/keys/update", { method: "POST", body: { id: k.id, enabled: !k.enabled } });
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Update failed", true);
+          }
+        });
+
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "btn-sm btn-danger";
+        btnDel.textContent = "Delete";
+        btnDel.addEventListener("click", async () => {
+          try {
+            await api("/admin/api/ai-control/keys/delete", { method: "POST", body: { id: k.id } });
+            showToast("Removed key " + (k.maskedKey || ""), false);
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Delete failed", true);
+          }
+        });
+
+        actWrap.append(btnTest, btnToggle, btnDel);
+        tdAct.append(actWrap);
+
+        tr.append(tdMain, tdStatus, tdQuota, tdAct);
+        tbody.append(tr);
+      }
+    }
+
+    function renderKeyUploadOutcomes(results) {
+      const box = $("ai-keys-upload-results");
+      if (!box) return;
+      box.replaceChildren();
+      const list = Array.isArray(results) ? results : [];
+      if (!list.length) {
+        box.classList.remove("show");
+        return;
+      }
+      box.classList.add("show");
+      for (const r of list) {
+        const row = document.createElement("div");
+        const isErr = r.check && r.check.status === "INVALID";
+        row.className = "log-row" + (isErr ? " err" : "");
+        const main = document.createElement("div");
+        main.className = "log-main";
+        const head = document.createElement("div");
+        head.className = "log-head";
+        const cat = document.createElement("span");
+        cat.className = "log-cat";
+        cat.textContent = (r.check && r.check.status) ? r.check.status : "SAVED";
+        const tit = document.createElement("span");
+        tit.textContent = (r.label || "Key") + " (" + (r.maskedKey || "") + ") · " + (r.action === "updated" ? "Updated" : "Saved");
+        head.append(cat, tit);
+        const det = document.createElement("div");
+        det.className = "log-detail";
+        det.textContent = (r.check && r.check.message) ? r.check.message : "Autosaved and checked using 0 credits.";
+        main.append(head, det);
+        row.append(main);
+        box.append(row);
+      }
+    }
+
+    async function submitAndTestOpenRouterKeysText(rawText, sourceLabel) {
+      clearNotice("ai-keys-notice");
+      const trimmed = String(rawText || "").trim();
+      if (!trimmed) {
+        notice("ai-keys-notice", "Select a .txt file or paste at least one OpenRouter API key first.", true);
+        return;
+      }
+      notice("ai-keys-notice", "Autosaving keys & running 0-credit verification (" + sourceLabel + ")…", false);
+      try {
+        const res = await api("/admin/api/ai-control/keys/upload", {
+          method: "POST",
+          body: { rawText: trimmed, autoTest: true }
+        });
+        if ($("ai-keys-paste-input")) $("ai-keys-paste-input").value = "";
+        if ($("ai-keys-file-input")) $("ai-keys-file-input").value = "";
+        renderKeyUploadOutcomes(res.results || []);
+        const active = (res.results || []).filter((x) => x.check && x.check.status === "ACTIVE").length;
+        const exhausted = (res.results || []).filter((x) => x.check && x.check.status === "QUOTA_EXHAUSTED").length;
+        const invalid = (res.results || []).filter((x) => x.check && x.check.status === "INVALID").length;
+        const summaryMsg =
+          "Autosaved " + String(res.totalValidParsed || 0) + " key(s) (" +
+          String(res.savedCount || 0) + " new, " + String(res.updatedCount || 0) + " updated) · " +
+          String(active) + " active, " + String(exhausted) + " quota-full, " + String(invalid) + " invalid (0 credits spent).";
+        notice("ai-keys-notice", summaryMsg, invalid > 0 && active === 0);
+        showToast(String(res.totalValidParsed || 0) + " keys autosaved & checked (0 credits)", invalid > 0 && active === 0);
+        await loadAiControlState();
+      } catch (err) {
+        notice("ai-keys-notice", err.message || "Could not upload OpenRouter keys.", true);
+        showToast(err.message || "Key upload failed", true);
+      }
+    }
+
+    function renderAiRegistryTable() {
+      const tbody = $("ai-ctrl-registry-tbody");
+      if (!tbody || !aiCtrlState) return;
+      const models = Array.isArray(aiCtrlState.models) ? aiCtrlState.models : [];
+      const contractF = ($("ai-ctrl-contract-filter") ? $("ai-ctrl-contract-filter").value : "all");
+      const q = ($("ai-ctrl-search") ? $("ai-ctrl-search").value : "").trim().toLowerCase();
+
+      const filtered = models.filter((m) => {
+        if (aiCtrlFilter === "free_verified" && (!m.freeVerified || m.status === "EXPIRED_REMOVED")) return false;
+        if (aiCtrlFilter === "initial25" && !m.isInitialCandidate) return false;
+        if (aiCtrlFilter === "healthy" && m.status !== "HEALTHY") return false;
+        if (aiCtrlFilter === "degraded" && !["DEGRADED", "RATE_LIMITED", "TEMPORARILY_UNAVAILABLE"].includes(m.status)) return false;
+        if (aiCtrlFilter === "unavailable" && !["EXPIRED_REMOVED", "NO_LONGER_FREE", "UNSUPPORTED", "DISABLED_BY_ADMIN"].includes(m.status)) return false;
+        if (contractF !== "all" && m.apiContract !== contractF) return false;
+        if (q) {
+          const hay = (m.modelId + " " + m.displayName + " " + m.providerSlug + " " + m.apiContract).toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if ($("ai-ctrl-reg-count")) {
+        $("ai-ctrl-reg-count").textContent = filtered.length + " of " + models.length + " models";
+      }
+
+      tbody.replaceChildren();
+      if (!filtered.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.style.textAlign = "center";
+        td.style.padding = "22px";
+        td.style.color = "var(--text-muted)";
+        td.textContent = "No models match this filter. Click Refresh OpenRouter Catalogue above to sync live models.";
+        tr.append(td);
+        tbody.append(tr);
+        return;
+      }
+
+      for (const m of filtered.slice(0, 120)) {
+        const tr = document.createElement("tr");
+
+        const tdModel = document.createElement("td");
+        const title = document.createElement("div");
+        title.style.fontWeight = "650";
+        title.style.color = "var(--text)";
+        title.textContent = m.displayName || m.modelId;
+        const idRow = document.createElement("div");
+        idRow.className = "mono";
+        idRow.style.fontSize = "11.5px";
+        idRow.style.color = "var(--text-muted)";
+        idRow.textContent = m.modelId + (m.isInitialCandidate ? " · Candidate25" : "");
+        tdModel.append(title, idRow);
+
+        const tdContract = document.createElement("td");
+        const contractBadge = document.createElement("span");
+        contractBadge.className = "ai-badge accent";
+        contractBadge.textContent = String(m.apiContract || "chat").toUpperCase();
+        const modTxt = document.createElement("div");
+        modTxt.style.fontSize = "11.5px";
+        modTxt.style.color = "var(--text-muted)";
+        modTxt.style.marginTop = "4px";
+        const inM = (m.inputModalities || []).join(",") || "text";
+        const outM = (m.outputModalities || []).join(",") || "text";
+        modTxt.textContent = inM + " -> " + outM + (m.contextLength ? (" · " + Math.round(m.contextLength / 1000) + "k") : "");
+        tdContract.append(contractBadge, modTxt);
+
+        const tdPrice = document.createElement("td");
+        const priceBadge = document.createElement("span");
+        priceBadge.className = "ai-badge " + (m.freeVerified ? "ok" : "err");
+        priceBadge.textContent = m.freeVerified ? "FREE VERIFIED ($0)" : (m.isZeroPriced ? "NON-:FREE $0" : "PAID");
+        const priceNote = document.createElement("div");
+        priceNote.style.fontSize = "11.5px";
+        priceNote.style.color = "var(--text-muted)";
+        priceNote.style.marginTop = "4px";
+        priceNote.textContent = String(m.freeVerificationNote || "").slice(0, 56);
+        tdPrice.append(priceBadge, priceNote);
+
+        const tdHealth = document.createElement("td");
+        const stBadge = document.createElement("span");
+        stBadge.className = "ai-badge " + aiStatusBadgeClass(m.status);
+        stBadge.textContent = m.status;
+        const hSub = document.createElement("div");
+        hSub.style.fontSize = "11.5px";
+        hSub.style.color = "var(--text-muted)";
+        hSub.style.marginTop = "4px";
+        const parts = [];
+        if (m.lastLatencyMs) parts.push(m.lastLatencyMs + "ms");
+        parts.push(m.successCount + "ok/" + m.failCount + "err");
+        if (m.lastFailureReason) parts.push(String(m.lastFailureReason).slice(0, 48));
+        hSub.textContent = parts.join(" · ");
+        tdHealth.append(stBadge, hSub);
+
+        const tdAct = document.createElement("td");
+        tdAct.className = "td-right";
+        const rowAct = document.createElement("div");
+        rowAct.className = "row-actions";
+
+        const testBtn = document.createElement("button");
+        testBtn.type = "button";
+        testBtn.className = "btn-sm";
+        testBtn.textContent = "Test";
+        testBtn.disabled = m.status === "EXPIRED_REMOVED";
+        testBtn.addEventListener("click", async () => {
+          setButtonLoading(testBtn, true, "…");
+          try {
+            const res = await api("/admin/api/ai-control/test-model", {
+              method: "POST",
+              body: { modelId: m.modelId, force: true }
+            });
+            const p = res.probe || {};
+            showToast(
+              p.ok
+                ? ("PASS: " + m.modelId + " (" + p.latencyMs + "ms)")
+                : ("FAIL: " + m.modelId + " — " + (p.errorReason || p.status)),
+              !p.ok
+            );
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Model test failed.", true);
+          } finally {
+            setButtonLoading(testBtn, false, null, "Test");
+          }
+        });
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "btn-sm btn-ghost";
+        toggleBtn.textContent = m.adminEnabled ? "Disable" : "Enable";
+        toggleBtn.addEventListener("click", async () => {
+          setButtonLoading(toggleBtn, true, "…");
+          try {
+            await api("/admin/api/ai-control/model-config", {
+              method: "POST",
+              body: { modelId: m.modelId, adminEnabled: !m.adminEnabled }
+            });
+            showToast((!m.adminEnabled ? "Enabled " : "Disabled ") + m.modelId, false);
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Update failed.", true);
+          } finally {
+            setButtonLoading(toggleBtn, false, null, m.adminEnabled ? "Disable" : "Enable");
+          }
+        });
+
+        rowAct.append(testBtn, toggleBtn);
+        tdAct.append(rowAct);
+        tr.append(tdModel, tdContract, tdPrice, tdHealth, tdAct);
+        tbody.append(tr);
+      }
+    }
+
+    function renderAiHistoryAndAudit() {
+      if (!aiCtrlState) return;
+      const histList = $("ai-ctrl-history-list");
+      const auditList = $("ai-ctrl-audit-list");
+      const hist = Array.isArray(aiCtrlState.testHistory) ? aiCtrlState.testHistory : [];
+      const audit = Array.isArray(aiCtrlState.auditLog) ? aiCtrlState.auditLog : [];
+      if ($("ai-ctrl-hist-count")) $("ai-ctrl-hist-count").textContent = String(hist.length);
+      if ($("ai-ctrl-audit-count")) $("ai-ctrl-audit-count").textContent = String(audit.length);
+
+      if (histList) {
+        histList.replaceChildren();
+        if (!hist.length) {
+          const empty = document.createElement("div");
+          empty.style.padding = "16px";
+          empty.style.color = "var(--text-muted)";
+          empty.textContent = "No self-test records yet. Run due tests or test any model above when quota is available.";
+          histList.append(empty);
+        } else {
+          for (const h of hist) {
+            const row = document.createElement("div");
+            row.className = "log-row" + (h.resultStatus === "HEALTHY" ? "" : " err");
+            const main = document.createElement("div");
+            main.className = "log-main";
+            const head = document.createElement("div");
+            head.className = "log-head";
+            const cat = document.createElement("span");
+            cat.className = "log-cat";
+            cat.textContent = h.resultStatus;
+            const tit = document.createElement("span");
+            tit.textContent = h.modelId + " (" + h.testCategory + ")";
+            head.append(cat, tit);
+            const det = document.createElement("div");
+            det.className = "log-detail";
+            det.textContent = (h.responsePreview || h.errorReason || h.endpointUsed) + " · " + h.latencyMs + "ms · by " + h.triggeredBy;
+            main.append(head, det);
+            const tm = document.createElement("div");
+            tm.className = "log-time";
+            tm.textContent = formatRelative(h.createdAt);
+            row.append(main, tm);
+            histList.append(row);
+          }
+        }
+      }
+
+      if (auditList) {
+        auditList.replaceChildren();
+        if (!audit.length) {
+          const empty = document.createElement("div");
+          empty.style.padding = "16px";
+          empty.style.color = "var(--text-muted)";
+          empty.textContent = "No catalogue changes logged yet.";
+          auditList.append(empty);
+        } else {
+          for (const a of audit) {
+            const row = document.createElement("div");
+            row.className = "log-row";
+            const main = document.createElement("div");
+            main.className = "log-main";
+            const head = document.createElement("div");
+            head.className = "log-head";
+            const cat = document.createElement("span");
+            cat.className = "log-cat";
+            cat.textContent = a.eventType;
+            const tit = document.createElement("span");
+            tit.textContent = a.summary;
+            head.append(cat, tit);
+            main.append(head);
+            const tm = document.createElement("div");
+            tm.className = "log-time";
+            tm.textContent = formatRelative(a.createdAt);
+            row.append(main, tm);
+            auditList.append(row);
+          }
+        }
+      }
+    }
+
+    async function loadAiControlState() {
+      if (navigator.onLine === false) return;
+      try {
+        const data = await api("/admin/api/ai-control/state");
+        renderAiControlState(data);
+      } catch {}
+    }
+
+    ["ctrl-free-only", "ctrl-auto-select", "ctrl-free-router"].forEach((id) => {
+      if ($(id)) $(id).addEventListener("change", syncAiCtrlToggleBadges);
+    });
+
+    document.querySelectorAll("[data-ai-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        aiCtrlFilter = btn.getAttribute("data-ai-filter") || "free_verified";
+        document.querySelectorAll("[data-ai-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderAiRegistryTable();
+      });
+    });
+    if ($("ai-ctrl-contract-filter")) $("ai-ctrl-contract-filter").addEventListener("change", renderAiRegistryTable);
+    if ($("ai-ctrl-search")) $("ai-ctrl-search").addEventListener("input", renderAiRegistryTable);
+
+    if ($("ctrl-save-btn")) {
+      $("ctrl-save-btn").addEventListener("click", async function () {
+        clearNotice("ai-ctrl-notice");
+        setButtonLoading(this, true, "Saving…");
+        try {
+          const res = await api("/admin/api/ai-control/settings", {
+            method: "POST",
+            body: {
+              freeOnlyMode: $("ctrl-free-only") ? $("ctrl-free-only").checked : true,
+              autoSelectEnabled: $("ctrl-auto-select") ? $("ctrl-auto-select").checked : true,
+              useOpenRouterFreeRouter: $("ctrl-free-router") ? $("ctrl-free-router").checked : true,
+              testFrequencyMinutes: Number($("ctrl-test-freq") ? $("ctrl-test-freq").value : 360) || 360,
+              maxTestsPerCycle: Number($("ctrl-max-probes") ? $("ctrl-max-probes").value : 3) || 3,
+              preferredModelId: $("ctrl-preferred-model") ? ($("ctrl-preferred-model").value || null) : null
+            }
+          });
+          notice("ai-ctrl-notice", "Saved AI Control Center settings (Free-Only: " + (res.config.freeOnlyMode ? "ON" : "OFF") + ").", false);
+          showToast("Saved AI Control Center settings", false);
+          await loadAiControlState();
+        } catch (err) {
+          notice("ai-ctrl-notice", err.message || "Could not save AI Control settings.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Save AI Control Settings");
+        }
+      });
+    }
+
+    if ($("ai-ctrl-sync-btn")) {
+      $("ai-ctrl-sync-btn").addEventListener("click", async function () {
+        clearNotice("ai-ctrl-notice");
+        setButtonLoading(this, true, "Syncing…");
+        try {
+          const res = await api("/admin/api/ai-control/refresh-catalog", { method: "POST", body: {} });
+          const s = res.sync || {};
+          notice(
+            "ai-ctrl-notice",
+            res.ok
+              ? ("Catalogue synced: " + (s.verifiedFreeCount || 0) + " verified free models, " + (s.initialCandidatesVerified || 0) + "/25 initial candidates found.")
+              : (s.error || "OpenRouter sync failed."),
+            !res.ok
+          );
+          showToast(res.ok ? ("Synced " + (s.verifiedFreeCount || 0) + " free models") : "Sync error", !res.ok);
+          await loadAiControlState();
+        } catch (err) {
+          notice("ai-ctrl-notice", err.message || "Catalogue sync failed.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Refresh OpenRouter Catalogue");
+        }
+      });
+    }
+
+    if ($("ctrl-quota-btn")) {
+      $("ctrl-quota-btn").addEventListener("click", async function () {
+        clearNotice("ai-ctrl-notice");
+        setButtonLoading(this, true, "Checking…");
+        try {
+          await api("/admin/api/ai-control/refresh-quota", { method: "POST", body: {} });
+          showToast("Refreshed live OpenRouter quota", false);
+          await loadAiControlState();
+        } catch (err) {
+          notice("ai-ctrl-notice", err.message || "Quota check failed.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Refresh Live Quota");
+        }
+      });
+    }
+
+    if ($("ai-ctrl-test-due-btn")) {
+      $("ai-ctrl-test-due-btn").addEventListener("click", async function () {
+        clearNotice("ai-ctrl-notice");
+        setButtonLoading(this, true, "Probing…");
+        try {
+          const res = await api("/admin/api/ai-control/test-due", { method: "POST", body: {} });
+          if (res.skippedReason) {
+            notice("ai-ctrl-notice", res.skippedReason, false);
+            showToast(res.skippedReason, false);
+          } else {
+            const msg = "Self-test finished: " + (res.ranCount || 0) + " ran (" + (res.passedCount || 0) + " healthy, " + (res.failedCount || 0) + " failed).";
+            notice("ai-ctrl-notice", msg, false);
+            showToast(msg, false);
+          }
+          await loadAiControlState();
+        } catch (err) {
+          notice("ai-ctrl-notice", err.message || "Self-test cycle failed.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Run Due Tests");
+        }
+      });
+    }
+
+    if ($("ai-keys-file-input")) {
+      $("ai-keys-file-input").addEventListener("change", async function () {
+        const file = this.files && this.files[0];
+        if (!file) return;
+        if (file.size > 512 * 1024) {
+          notice("ai-keys-notice", "That file is too large. Please upload a .txt file under 512 KB.", true);
+          this.value = "";
+          return;
+        }
+        const text = await file.text();
+        await submitAndTestOpenRouterKeysText(text, file.name);
+      });
+    }
+
+    if ($("ai-keys-dropzone")) {
+      const dz = $("ai-keys-dropzone");
+      dz.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        dz.classList.add("dragover");
+      });
+      dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+      dz.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        dz.classList.remove("dragover");
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (!file) return;
+        if (file.size > 512 * 1024) {
+          notice("ai-keys-notice", "That file is too large. Please upload a .txt file under 512 KB.", true);
+          return;
+        }
+        const text = await file.text();
+        await submitAndTestOpenRouterKeysText(text, file.name);
+      });
+    }
+
+    if ($("ai-keys-save-btn")) {
+      $("ai-keys-save-btn").addEventListener("click", async function () {
+        const raw = $("ai-keys-paste-input") ? $("ai-keys-paste-input").value : "";
+        setButtonLoading(this, true, "Saving & Checking…");
+        try {
+          await submitAndTestOpenRouterKeysText(raw, "pasted keys");
+        } finally {
+          setButtonLoading(this, false, null, "Save & Test Keys (0 Credits)");
+        }
+      });
+    }
+
+    if ($("ai-keys-test-all-btn")) {
+      $("ai-keys-test-all-btn").addEventListener("click", async function () {
+        clearNotice("ai-keys-notice");
+        setButtonLoading(this, true, "Checking…");
+        try {
+          const res = await api("/admin/api/ai-control/keys/test-all", { method: "POST", body: {} });
+          const msg =
+            "Checked " + String(res.testedCount || 0) + " key(s) with 0 credits: " +
+            String(res.activeCount || 0) + " active, " +
+            String(res.exhaustedCount || 0) + " daily-exhausted, " +
+            String(res.invalidCount || 0) + " invalid.";
+          notice("ai-keys-notice", msg, false);
+          showToast(msg, false);
+          await loadAiControlState();
+        } catch (err) {
+          notice("ai-keys-notice", err.message || "Could not check keys.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Re-Check All Keys (0 Credits)");
+        }
+      });
+    }
+
     hydrateFromLocalStorage();
     setActiveTab(activeTab, false);
     connectAdminWebSocket();
@@ -7362,6 +8438,7 @@ ${sharedPwaScript}
       refreshHealth(),
       refreshOverview(),
       flushOfflineQueue().then(() => loadProviders(editingProviderId)),
+      loadAiControlState(),
       refreshWhatsApp(),
       refreshLogs(),
       loadBehaviorAndContacts(),

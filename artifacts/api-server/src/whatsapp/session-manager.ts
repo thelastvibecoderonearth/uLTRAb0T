@@ -32,6 +32,7 @@ import {
   type MultimodalVideoPart,
   type OwnerPresenceContext,
 } from './ai-router.js';
+import { isValidAudioBuffer } from './openrouter-tester.js';
 import { buildVCard, extractDocumentText, parseVCardSummary, resolveMediaPayload } from './media-utils.js';
 import { recordWorkerActivity } from './worker-activity.js';
 import {
@@ -4194,19 +4195,32 @@ export class WhatsAppSessionManager {
         await new Promise((r) => setTimeout(r, 180));
       }
 
+      let sentVoiceOk = false;
       if (wantsVoiceReply) {
         const ttsBuf = await synthesizeSpeechBuffer(this.pool, trimmed);
-        if (ttsBuf) {
+        const audioMeta = ttsBuf ? isValidAudioBuffer(ttsBuf) : { valid: false, format: 'unknown' as const };
+        if (ttsBuf && audioMeta.valid) {
+          const mime =
+            audioMeta.format === 'ogg'
+              ? 'audio/ogg; codecs=opus'
+              : audioMeta.format === 'mp3'
+                ? 'audio/mpeg'
+                : audioMeta.format === 'flac'
+                  ? 'audio/flac'
+                  : 'audio/wav';
           const { sent: ttsSent } = await sendWithJidFallback({
             audio: ttsBuf,
-            mimetype: 'audio/ogg; codecs=opus',
-            ptt: true,
+            mimetype: mime,
+            ptt: audioMeta.format === 'ogg',
           }).catch(() => ({ sent: undefined, targetJid: canonicalRemoteJid }));
-          this.rememberBotSentId(params.sessionId, ttsSent?.key?.id);
+          if (ttsSent?.key?.id) {
+            sentVoiceOk = true;
+            this.rememberBotSentId(params.sessionId, ttsSent.key.id);
+          }
         }
       }
 
-      if (liveTyping && !wantsVoiceReply) {
+      if (liveTyping && !sentVoiceOk) {
         const chunks = buildProgressiveTextChunks(trimmed);
         const firstChunk = chunks[0] || trimmed;
         const { sent: initialSent, targetJid } = await sendWithJidFallback({ text: firstChunk });
@@ -4251,7 +4265,7 @@ export class WhatsAppSessionManager {
           payload: { remoteJid: canonicalRemoteJid, waMessageId: finalOutId, preview: trimmed.slice(0, 140) },
         });
       } else {
-        const bubbles = simulateHuman && !wantsVoiceReply ? this.splitNaturalReplyBubbles(trimmed) : [trimmed];
+        const bubbles = simulateHuman && !sentVoiceOk ? this.splitNaturalReplyBubbles(trimmed) : [trimmed];
         for (let i = 0; i < bubbles.length; i++) {
           const bubbleText = bubbles[i];
           if (i > 0 && simulateHuman) {

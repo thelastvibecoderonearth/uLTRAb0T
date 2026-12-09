@@ -20,6 +20,27 @@ import { recordWorkerActivity } from './worker-activity.js';
 import { getUserBotSettings } from './user-settings.js';
 import { publishWorkerEvent } from './ws-hub.js';
 import { getGlobalFeatureFlags } from './feature-flags.js';
+import {
+  getAiControlConfig,
+  getCachedQuotaSnapshot,
+  isFreeVariantSlug,
+  isProviderAllowedUnderFreeMode,
+  recordOpenRouterCall,
+  resolveOpenRouterApiKey,
+  resolveOpenRouterApiKeys,
+} from './openrouter-quota.js';
+import { getRegistryModel, listRegistryModels, syncOpenRouterCatalog } from './openrouter-catalog.js';
+import {
+  isValidAudioBuffer,
+  runDueHealthChecks,
+  startOpenRouterScheduler,
+  stopOpenRouterScheduler,
+} from './openrouter-tester.js';
+import {
+  detectAiTaskType,
+  recordUserModelSwitch,
+  selectRankedCandidatesForTask,
+} from './ai-selector.js';
 
 let workerRoundRobin = 0;
 
@@ -678,7 +699,8 @@ export async function resolveSharedEncryptedKeyForType(
 
 function resolveApiKeyCandidatesForRow(
   row: { provider_type: string; encrypted_api_key: string },
-  allRows: Array<{ provider_type: string; encrypted_api_key: string }>
+  allRows: Array<{ provider_type: string; encrypted_api_key: string }>,
+  poolOpenRouterKeys?: string[]
 ): string[] {
   const keys: string[] = [];
   const seen = new Set<string>();
@@ -689,6 +711,9 @@ function resolveApiKeyCandidatesForRow(
       keys.push(trimmed);
     }
   };
+  if (row.provider_type === 'openrouter' && Array.isArray(poolOpenRouterKeys)) {
+    for (const pk of poolOpenRouterKeys) addKey(pk);
+  }
   if (row.encrypted_api_key) {
     try {
       addKey(decryptWorkerSecret(row.encrypted_api_key));
@@ -1191,173 +1216,21 @@ export async function runSelfHealingAiCycle(
   selfHealInFlight = (async () => {
     lastSelfHealAt = Date.now();
     try {
-      const catalog = await refreshLiveOpenRouterCatalog(Boolean(opts?.force));
-      const rowsRes = await pool
-        .query<{
-          id: string;
-          name: string;
-          provider_type: string;
-          base_url: string;
-          encrypted_api_key: string;
-          default_model: string;
-          priority: number;
-          enabled: boolean;
-          last_status: string | null;
-        }>(
-          `SELECT id::text AS id, name, provider_type, base_url, encrypted_api_key, default_model, priority, enabled, last_status
-           FROM ai_providers
-           ORDER BY priority ASC, id ASC`
-        )
-        .catch(() => ({
-          rows: [] as Array<{
-            id: string;
-            name: string;
-            provider_type: string;
-            base_url: string;
-            encrypted_api_key: string;
-            default_model: string;
-            priority: number;
-            enabled: boolean;
-            last_status: string | null;
-          }>,
-        }));
-
-      if (rowsRes.rows.length === 0) return;
-
-      const sharedOr = await resolveSharedEncryptedKeyForType(pool, 'openrouter').catch(() => null);
-      const orKey = sharedOr?.plainApiKey || '';
-      const verifiedText: string[] = [];
-      const verifiedVision: string[] = [];
-      let fixedCount = 0;
-
-      if (orKey) {
-        const textCandidates = getDynamicFreeModelsForModality('text').slice(0, 6);
-        const visionCandidates = getDynamicFreeModelsForModality('image').slice(0, 5);
-
-        const [textProbes, visionProbes] = await Promise.all([
-          Promise.all(
-            textCandidates.map(async (m) => ({
-              model: m,
-              ...(await probeFastTextModel('https://openrouter.ai/api/v1/chat/completions', orKey, m, 7_000)),
-            }))
-          ),
-          Promise.all(
-            visionCandidates.map(async (m) => ({
-              model: m,
-              ...(await probeFastTinyImageModel('https://openrouter.ai/api/v1/chat/completions', orKey, m, 7_500)),
-            }))
-          ),
-        ]);
-
-        const okText = textProbes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
-        const okVision = visionProbes.filter((p) => p.ok).sort((a, b) => a.latencyMs - b.latencyMs);
-        verifiedText.push(...okText.map((p) => p.model));
-        verifiedVision.push(...okVision.map((p) => p.model));
-
-        const keyAlreadyFreeOnly = isKeyFreeTierOnly(orKey);
-        const topPaidOr = rowsRes.rows.find(
-          (r) =>
-            r.enabled &&
-            r.provider_type === 'openrouter' &&
-            !isFreeOpenRouterModel(r.default_model)
-        );
-        let probePaidBlocked = keyAlreadyFreeOnly;
-        if (topPaidOr && !keyAlreadyFreeOnly) {
-          const paidCheck = await probeFastTextModel(
-            'https://openrouter.ai/api/v1/chat/completions',
-            orKey,
-            topPaidOr.default_model,
-            6_000
-          );
-          if (!paidCheck.ok && isCreditOrQuotaError(paidCheck.status, paidCheck.error || '')) {
-            probePaidBlocked = true;
-            markKeyFreeTierOnly(orKey, 'auto_heal_credit_shield');
-          }
-        }
-
-        const existingModelsLower = new Set(
-          rowsRes.rows.map((r) => `${r.provider_type}::${r.default_model.toLowerCase()}`)
-        );
-        const bestReplacement = okVision[0]?.model || okText[0]?.model || 'openrouter/free';
-
-        for (const r of rowsRes.rows) {
-          if (r.provider_type !== 'openrouter') continue;
-          const mLower = r.default_model.trim().toLowerCase();
-          const isDeadSlug = Boolean(
-            isExcludedNonChatModel(mLower) ||
-              (catalog &&
-                catalog.allIds.size > 50 &&
-                !catalog.allIds.has(mLower) &&
-                mLower !== 'openrouter/free')
-          );
-          const isVerifiedWorking =
-            verifiedText.some((m) => m.toLowerCase() === mLower) ||
-            verifiedVision.some((m) => m.toLowerCase() === mLower);
-
-          if (isVerifiedWorking && r.last_status !== 'healthy') {
-            await pool
-              .query(`UPDATE ai_providers SET last_status = 'healthy', updated_at = NOW() WHERE id = $1`, [r.id])
-              .catch(() => {});
-          } else if (isDeadSlug && r.enabled) {
-            const candidateReplacement =
-              [...okVision.map((x) => x.model), ...okText.map((x) => x.model), 'openrouter/free'].find(
-                (m) => !existingModelsLower.has(`openrouter::${m.toLowerCase()}`)
-              ) || null;
-            if (candidateReplacement) {
-              existingModelsLower.add(`openrouter::${candidateReplacement.toLowerCase()}`);
-              await pool
-                .query(
-                  `UPDATE ai_providers
-                   SET default_model = $1, last_status = 'healthy', updated_at = NOW()
-                   WHERE id = $2`,
-                  [candidateReplacement, r.id]
-                )
-                .catch(() => {});
-              await upsertAiModelSync(pool, {
-                modelId: candidateReplacement,
-                providerId: r.id,
-                name: `${r.name} (${candidateReplacement})`,
-                enabled: true,
-                isDefault: r.priority === 1,
-              });
-              fixedCount += 1;
-            } else {
-              await pool
-                .query(`UPDATE ai_providers SET last_status = 'error', updated_at = NOW() WHERE id = $1`, [r.id])
-                .catch(() => {});
-            }
-          } else if (probePaidBlocked && !isFreeOpenRouterModel(r.default_model) && r.enabled && r.priority <= 5) {
-            await pool
-              .query(
-                `UPDATE ai_providers SET priority = LEAST(100, GREATEST(30, priority + 30)), last_status = 'error', updated_at = NOW() WHERE id = $1`,
-                [r.id]
-              )
-              .catch(() => {});
-            fixedCount += 1;
-          }
-        }
-
-        if (probePaidBlocked && bestReplacement) {
-          await pool
-            .query(
-              `UPDATE ai_providers
-               SET priority = 1, enabled = true, last_status = 'healthy', updated_at = NOW()
-               WHERE provider_type = 'openrouter' AND default_model = $1`,
-              [bestReplacement]
-            )
-            .catch(() => {});
-        }
-      }
-
-      summaryOut = { fixedCount, verifiedText, verifiedVision };
-      if (fixedCount > 0 || opts?.force) {
-        recordWorkerActivity({
-          category: 'system',
-          summary: `Auto-AI healer checked fleet (${verifiedText.length} text, ${verifiedVision.length} vision OK)`,
-          detail: `Fixed ${fixedCount} broken/credit-blocked entry${opts?.reason ? ` · Trigger: ${opts.reason}` : ''}`,
-          ok: verifiedText.length > 0,
-        });
-      }
+      await syncOpenRouterCatalog(pool, opts?.reason || 'self_heal');
+      await refreshLiveOpenRouterCatalog(Boolean(opts?.force));
+      const dueRes = await runDueHealthChecks(pool, opts?.reason || 'self_heal');
+      const healthyRows = await listRegistryModels(pool, { onlyFreeVerified: true, status: 'HEALTHY' });
+      const verifiedText = healthyRows
+        .filter((r) => r.outputModalities.includes('text'))
+        .map((r) => r.modelId);
+      const verifiedVision = healthyRows
+        .filter((r) => r.inputModalities.includes('image') && r.outputModalities.includes('text'))
+        .map((r) => r.modelId);
+      summaryOut = {
+        fixedCount: dueRes.passedCount,
+        verifiedText,
+        verifiedVision,
+      };
     } catch {
       // Never crash background loop
     } finally {
@@ -1371,21 +1244,13 @@ export async function runSelfHealingAiCycle(
 
 export function triggerBackgroundAiSelfHeal(pool: Pool, reason: string): void {
   if (Date.now() - lastSelfHealAt < 90_000 || selfHealInFlight) return;
+  const quota = getCachedQuotaSnapshot();
+  if (quota.isQuotaExhausted) return;
   void runSelfHealingAiCycle(pool, { reason }).catch(() => {});
 }
 
 export function startAiSelfHealingLoop(pool: Pool): void {
-  const initial = setTimeout(() => {
-    void runSelfHealingAiCycle(pool, { force: true, reason: 'startup' });
-  }, 4_000);
-  initial.unref();
-
-  if (!selfHealTimer) {
-    selfHealTimer = setInterval(() => {
-      void runSelfHealingAiCycle(pool, { reason: 'periodic_watchdog' });
-    }, 8 * 60_000);
-    selfHealTimer.unref();
-  }
+  startOpenRouterScheduler(pool);
 }
 
 export function stopAiSelfHealingLoop(): void {
@@ -1393,6 +1258,7 @@ export function stopAiSelfHealingLoop(): void {
     clearInterval(selfHealTimer);
     selfHealTimer = null;
   }
+  stopOpenRouterScheduler();
 }
 
 export async function testSingleAiProvider(params: {
@@ -1402,6 +1268,7 @@ export async function testSingleAiProvider(params: {
   defaultModel: string;
   apiKey: string;
   prompt?: string;
+  pool?: Pool;
 }): Promise<{
   ok: boolean;
   status: number;
@@ -1413,6 +1280,28 @@ export async function testSingleAiProvider(params: {
 }> {
   const startedAt = Date.now();
   await assertSafeAiProviderUrl(params.baseUrl);
+  if (params.pool) {
+    const controlCfg = await getAiControlConfig(params.pool);
+    const regRow =
+      params.providerType.toLowerCase() === 'openrouter'
+        ? await getRegistryModel(params.pool, params.defaultModel).catch(() => null)
+        : null;
+    const allowed = isProviderAllowedUnderFreeMode(
+      params.providerType,
+      params.defaultModel,
+      controlCfg.freeOnlyMode,
+      regRow
+    );
+    if (!allowed) {
+      return {
+        ok: false,
+        status: 403,
+        latencyMs: Date.now() - startedAt,
+        model: params.defaultModel,
+        error: `Blocked by FREE ONLY mode (${params.providerType}:${params.defaultModel} is not a verified free OpenRouter model).`,
+      };
+    }
+  }
   await refreshLiveOpenRouterCatalog().catch(() => null);
   const normalizedBase = params.baseUrl.trim().replace(/\/+$/, '');
   const chatCompletionsUrl = normalizedBase.endsWith('/chat/completions')
@@ -3155,8 +3044,43 @@ export async function generateClientAiReply(
 
   await refreshLiveOpenRouterCatalog().catch(() => null);
 
+  const controlCfg = await getAiControlConfig(pool);
+  const poolOpenRouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
+  const detectedTask = detectAiTaskType({
+    text: raw,
+    mediaModality: activeModality,
+    hasDocument: Boolean(params.documentContext),
+  });
+  const selectorDecision = await selectRankedCandidatesForTask(pool, {
+    task: detectedTask,
+    userId: params.userId,
+    requireChatEndpoint: true,
+  });
+
+  const registryRowsAll = await listRegistryModels(pool, { excludeRemoved: false }).catch(() => []);
+  const registryByModel = new Map(registryRowsAll.map((r) => [r.modelId.toLowerCase(), r]));
+
   const failureDetails: string[] = [];
-  const ordered = providersRes.rows;
+  const ordered = providersRes.rows.filter((p) => {
+    if (!controlCfg.freeOnlyMode) return true;
+    return p.provider_type.toLowerCase() === 'openrouter';
+  });
+
+  if (controlCfg.freeOnlyMode && ordered.length === 0) {
+    const orKeyDirect = await resolveOpenRouterApiKey(pool).catch(() => '');
+    if (orKeyDirect) {
+      ordered.push({
+        id: 'openrouter-free-selector',
+        name: 'OpenRouter Free Pool',
+        provider_type: 'openrouter',
+        base_url: 'https://openrouter.ai/api/v1',
+        encrypted_api_key: encryptWorkerSecret(orKeyDirect),
+        default_model: selectorDecision.candidateIds[0] || 'openrouter/free',
+        priority: 1,
+        last_status: 'configured',
+      });
+    }
+  }
 
   const executeReplyAttempt = async (
     attemptModality: AiModality,
@@ -3169,10 +3093,23 @@ export async function generateClientAiReply(
     let forceVideoFrameOnly = false;
     const pinnedForAttempt =
       attemptModality === activeModality
-        ? activePinnedModel
+        ? selectorDecision.pinnedModelId || activePinnedModel
         : attemptModality === 'text' && cfg.model_id && cfg.model_id !== 'auto'
           ? cfg.model_id
           : null;
+
+    const attemptTask =
+      attemptModality === activeModality
+        ? detectedTask
+        : detectAiTaskType({ text: raw, mediaModality: attemptModality, hasDocument: Boolean(params.documentContext) });
+    const attemptSelector =
+      attemptTask === detectedTask
+        ? selectorDecision
+        : await selectRankedCandidatesForTask(pool, {
+            task: attemptTask,
+            userId: params.userId,
+            requireChatEndpoint: true,
+          });
 
     if (ordered.length > 0) {
       let attemptPrefId: string | null = attemptModality === activeModality ? preferredProviderId : null;
@@ -3208,8 +3145,8 @@ export async function generateClientAiReply(
               supportsModalityPreset(b.default_model, attemptModality) || b.provider_type === 'openrouter' ? 0 : 1;
             if (aMod !== bMod) return aMod - bMod;
           }
-          const aKeys = resolveApiKeyCandidatesForRow(a, ordered);
-          const bKeys = resolveApiKeyCandidatesForRow(b, ordered);
+          const aKeys = resolveApiKeyCandidatesForRow(a, ordered, poolOpenRouterKeys);
+          const bKeys = resolveApiKeyCandidatesForRow(b, ordered, poolOpenRouterKeys);
           const aCool = aKeys[0] ? isModelCoolingDown(aKeys[0], a.default_model) : true;
           const bCool = bKeys[0] ? isModelCoolingDown(bKeys[0], b.default_model) : true;
           if (aCool !== bCool) return aCool ? 1 : -1;
@@ -3227,11 +3164,17 @@ export async function generateClientAiReply(
 
       const triedKeyModelPairs = new Set<string>();
       const preProbedVisionKeys = new Set<string>();
+      const attemptedPrimaryModel = attemptSelector.pinnedModelId || attemptSelector.candidateIds[0] || null;
+      let failedModelsCount = 0;
 
       for (const p of candidates) {
         if (Date.now() > attemptDeadline) break;
 
-        const apiKeys = resolveApiKeyCandidatesForRow(p, ordered);
+        if (controlCfg.freeOnlyMode && p.provider_type.toLowerCase() !== 'openrouter') {
+          continue;
+        }
+
+        const apiKeys = resolveApiKeyCandidatesForRow(p, ordered, poolOpenRouterKeys);
         if (apiKeys.length === 0) {
           failureDetails.push(`${p.name}: missing API key`);
           continue;
@@ -3243,7 +3186,7 @@ export async function generateClientAiReply(
           (attemptPrefId === p.id || (p.provider_type === 'openrouter' && Boolean(pinnedForAttempt?.includes('/')))) &&
           pinnedForAttempt
             ? pinnedForAttempt
-            : p.default_model;
+            : attemptSelector.candidateIds[0] || p.default_model;
 
         const normalizedBase = p.base_url.replace(/\/+$/, '');
         const chatCompletionsUrl = normalizedBase.endsWith('/chat/completions')
@@ -3256,17 +3199,19 @@ export async function generateClientAiReply(
         for (const apiKey of apiKeys) {
           if (Date.now() > attemptDeadline) break;
 
-          // Race tiny-image vision pre-probes for first healthy model (max 2.8s cap instead of waiting 6.5s on slow candidates)
+          // Only run vision pre-probes if quota is not exhausted and we have no verified healthy vision models
           if (
             p.provider_type === 'openrouter' &&
+            !getCachedQuotaSnapshot().isQuotaExhausted &&
             (attemptModality === 'image' || (attemptModality === 'video' && Boolean(attemptFallbackImgMessages))) &&
             getRecentlyVerifiedHealthyModels(apiKey, 'image').length === 0 &&
+            attemptSelector.rankedCandidates.filter((r) => r.status === 'HEALTHY').length === 0 &&
             !preProbedVisionKeys.has(keyFingerprint(apiKey))
           ) {
             preProbedVisionKeys.add(keyFingerprint(apiKey));
             const visionProbePool = getDynamicFreeModelsForModality('image')
               .filter((m) => !isModelCoolingDown(apiKey, m) && !isModelCoolingDown(apiKey, `image:${m}`))
-              .slice(0, 3);
+              .slice(0, 2);
             if (visionProbePool.length > 0) {
               const firstWinnerPromise = Promise.any(
                 visionProbePool.map(async (m) => {
@@ -3277,17 +3222,40 @@ export async function generateClientAiReply(
               );
               await Promise.race([
                 firstWinnerPromise.catch(() => null),
-                new Promise((r) => setTimeout(r, 2_800)),
+                new Promise((r) => setTimeout(r, 2_500)),
               ]);
             }
           }
 
+          const legacyFallbackPool = buildOpenRouterModelsToTry(primaryModel, p.default_model, attemptModality, apiKey);
           const rawModels =
             p.provider_type === 'openrouter'
-              ? buildOpenRouterModelsToTry(primaryModel, p.default_model, attemptModality, apiKey)
+              ? Array.from(
+                  new Set([
+                    ...(attemptSelector.candidateIds.length > 0 ? attemptSelector.candidateIds : []),
+                    ...legacyFallbackPool,
+                  ])
+                )
               : Array.from(new Set([primaryModel, p.default_model].filter(Boolean)));
 
-          const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, attemptModality);
+          const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, attemptModality).filter((model) => {
+            if (p.provider_type !== 'openrouter') return !controlCfg.freeOnlyMode;
+            const reg = registryByModel.get(model.toLowerCase()) || null;
+            if (controlCfg.freeOnlyMode) {
+              if (!isFreeVariantSlug(model)) return false;
+              if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
+                return false;
+              }
+            }
+            if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') {
+              return false;
+            }
+            if (reg && (!reg.adminEnabled || reg.status === 'DISABLED_BY_ADMIN' || reg.status === 'EXPIRED_REMOVED')) {
+              return false;
+            }
+            return true;
+          });
+
           let keyInvalid = false;
 
           for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
@@ -3297,7 +3265,7 @@ export async function generateClientAiReply(
             if (p.provider_type === 'openrouter' && isExcludedNonChatModel(model)) {
               continue;
             }
-            if (p.provider_type === 'openrouter' && isKeyFreeTierOnly(apiKey) && !isFreeOpenRouterModel(model)) {
+            if (p.provider_type === 'openrouter' && (controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) {
               continue;
             }
             if (attemptModality === 'audio' && !supportsModalityPreset(model, 'audio') && p.provider_type === 'openrouter') {
@@ -3328,6 +3296,9 @@ export async function generateClientAiReply(
                 body: JSON.stringify({ model, messages: activeMessages, max_tokens: desiredMaxTokens }),
                 signal: AbortSignal.timeout(timeoutMs),
               });
+              if (p.provider_type === 'openrouter') {
+                recordOpenRouterCall(res.status, undefined, apiKey, pool);
+              }
 
               // If a video model rejects inline video_url data URI, switch to fast crisp frame thumbnail immediately
               if (
@@ -3349,6 +3320,9 @@ export async function generateClientAiReply(
                   body: JSON.stringify({ model, messages: activeMessages, max_tokens: desiredMaxTokens }),
                   signal: AbortSignal.timeout(Math.min(9_000, Math.max(3_000, attemptDeadline - Date.now()))),
                 });
+                if (p.provider_type === 'openrouter') {
+                  recordOpenRouterCall(res.status, undefined, apiKey, pool);
+                }
               }
 
               if (
@@ -3368,10 +3342,17 @@ export async function generateClientAiReply(
                   body: JSON.stringify({ model, messages: textOnlyMessages, max_tokens: desiredMaxTokens }),
                   signal: AbortSignal.timeout(Math.min(9_000, Math.max(3_000, attemptDeadline - Date.now()))),
                 });
+                if (p.provider_type === 'openrouter') {
+                  recordOpenRouterCall(res.status, undefined, apiKey, pool);
+                }
               }
 
               if (!res.ok) {
                 const errText = await res.text().catch(() => '');
+                if (p.provider_type === 'openrouter') {
+                  recordOpenRouterCall(res.status, errText, apiKey, pool);
+                }
+                failedModelsCount += 1;
                 const reason = `HTTP ${res.status}: ${errText.slice(0, 140)}`;
                 failureDetails.push(`${p.name}(${model}): ${reason}`);
                 console.warn(`[Worker AI] Provider ${p.name} (${model}) returned ${reason}`);
@@ -3379,17 +3360,23 @@ export async function generateClientAiReply(
                   keyInvalid = true;
                   break;
                 }
+                if (
+                  p.provider_type === 'openrouter' &&
+                  res.status === 429 &&
+                  /per[- ]?day|daily|requests per day/i.test(errText)
+                ) {
+                  // Rotate immediately to the next uploaded OpenRouter API key
+                  break;
+                }
                 if (isCreditOrQuotaError(res.status, errText)) {
                   if (p.provider_type === 'openrouter' && !isFreeOpenRouterModel(model)) {
                     markKeyFreeTierOnly(apiKey, 'credit_limit');
-                    triggerBackgroundAiSelfHeal(pool, 'credit_402');
                   }
                   markModelCooldown(apiKey, model, 20 * 60_000, 'credit_limit');
                 } else if (res.status === 429) {
-                  markModelCooldown(apiKey, model, 45_000, 'rate_limit');
+                  markModelCooldown(apiKey, model, 60_000, 'rate_limit');
                 } else if (res.status === 404) {
                   markModelCooldown(apiKey, model, 60 * 60_000, 'model_not_found');
-                  triggerBackgroundAiSelfHeal(pool, 'model_404');
                 } else if ((res.status === 400 || res.status === 422) && isMediaAttempt) {
                   markModelCooldown(apiKey, `${attemptModality}:${model}`, 15 * 60_000, 'media_rejected');
                 }
@@ -3403,12 +3390,13 @@ export async function generateClientAiReply(
               };
               let reply = extractChoiceText(json.choices?.[0]);
               if (!reply) {
+                failedModelsCount += 1;
                 failureDetails.push(`${p.name}(${model}): empty content`);
                 continue;
               }
 
-              // Reject timestamped song-lyric / subtitle hallucinations (e.g. [0.0:] ... [4.8:] ...)
               if (hasTimestampedLyricOutput(reply) || (json.model && isExcludedNonChatModel(json.model))) {
+                failedModelsCount += 1;
                 failureDetails.push(`${p.name}(${model}): rejected lyric/timestamp format`);
                 markModelCooldown(apiKey, model, 60 * 60_000, 'timestamp_lyric_hallucination');
                 continue;
@@ -3444,16 +3432,41 @@ export async function generateClientAiReply(
                   if (retried && !isSilentModelOutput(retried) && !hasTimestampedLyricOutput(retried)) {
                     reply = stripLeadingTimestampTags(retried);
                   } else {
+                    failedModelsCount += 1;
                     failureDetails.push(`${p.name}(${model}): empty/suppressed output`);
                     continue;
                   }
                 } else {
+                  failedModelsCount += 1;
                   failureDetails.push(`${p.name}(${model}): empty/suppressed output`);
                   continue;
                 }
               }
 
-              markModelHealthy(apiKey, attemptModality, model, Date.now() - reqT0);
+              const latencyMs = Date.now() - reqT0;
+              markModelHealthy(apiKey, attemptModality, model, latencyMs);
+
+              if (p.provider_type === 'openrouter') {
+                await pool
+                  .query(
+                    `UPDATE openrouter_model_registry
+                     SET status = 'HEALTHY', last_success_at = NOW(), last_latency_ms = $1,
+                         success_count = success_count + 1, consecutive_failures = 0, cooldown_until = NULL, updated_at = NOW()
+                     WHERE model_id = $2`,
+                    [latencyMs, model]
+                  )
+                  .catch(() => {});
+
+                if (failedModelsCount > 0 && attemptedPrimaryModel && model !== attemptedPrimaryModel) {
+                  void recordUserModelSwitch(pool, {
+                    userId: params.userId,
+                    fromModel: attemptedPrimaryModel,
+                    toModel: model,
+                    task: attemptTask,
+                    reason: failureDetails[0] || 'automatic_failover',
+                  });
+                }
+              }
 
               if (aiMentioned && !reply.includes(publicAppUrl)) {
                 reply = `${reply}\n\nPowered by *${cfg.bot_name}* on Ultimate Bot (${publicAppUrl}).`;
@@ -3463,13 +3476,14 @@ export async function generateClientAiReply(
               }
 
               if (json.usage) {
+                const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(p.id);
                 await pool
                   .query(
                     `INSERT INTO ai_usage (user_id, provider_id, model_id, prompt_tokens, completion_tokens, total_tokens)
                      VALUES ($1, $2, $3, $4, $5, $6)`,
                     [
                       params.userId,
-                      p.id,
+                      isUuid ? p.id : null,
                       json.model || model,
                       json.usage.prompt_tokens ?? 0,
                       json.usage.completion_tokens ?? 0,
@@ -3495,6 +3509,7 @@ export async function generateClientAiReply(
 
               return reply;
             } catch (err) {
+              failedModelsCount += 1;
               const msg = err instanceof Error ? err.message : String(err);
               if (attemptModality === 'video' && !forceVideoFrameOnly && attemptFallbackImgMessages) {
                 forceVideoFrameOnly = true;
@@ -3508,10 +3523,15 @@ export async function generateClientAiReply(
         }
       }
     } else {
-      failureDetails.push('No enabled rows in ai_providers');
+      failureDetails.push(
+        controlCfg.freeOnlyMode
+          ? 'No free-verified OpenRouter worker available (Free-Only mode active)'
+          : 'No enabled rows in ai_providers'
+      );
     }
 
-    const geminiKey = cleanEnv('GEMINI_API_KEY');
+    // Strict Free-Only shield: NEVER fall back to paid GEMINI_API_KEY unless admin explicitly turns off Free-Only mode
+    const geminiKey = !controlCfg.freeOnlyMode ? cleanEnv('GEMINI_API_KEY') : '';
     if (geminiKey && Date.now() < attemptDeadline) {
       for (const geminiModel of ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash']) {
         try {
@@ -3562,12 +3582,12 @@ export async function generateClientAiReply(
     return null;
   };
 
-  // Primary attempt using exact active modality (20s multimodal budget so guaranteed Text AI failover always has dedicated budget!)
+  // Primary attempt using exact active modality
   const primaryBudgetMs = activeModality === 'text' ? 24_000 : 19_000;
   const primaryReply = await executeReplyAttempt(activeModality, messages, fallbackImageMessages, primaryBudgetMs);
   if (primaryReply) return primaryReply;
 
-  // Automatic Multimodal -> Verified Text AI Failover (has its own fresh 14s budget so it NEVER dies after a photo/video!)
+  // Automatic Multimodal -> Verified Free Text AI Failover preserving full persona, memory & conversation context
   if (activeModality !== 'text') {
     const mediaLabel =
       activeModality === 'image' ? 'photo/image' : activeModality === 'audio' ? 'voice note' : 'video clip';
@@ -3606,11 +3626,11 @@ export async function generateClientAiReply(
     }).catch(() => {});
   }
 
-  triggerBackgroundAiSelfHeal(pool, 'all_providers_failed');
-
   const summaryDetail = failureDetails.length
     ? failureDetails.slice(0, 4).join(' | ').slice(0, 260)
-    : 'All enabled AI providers failed or returned empty/silent response';
+    : controlCfg.freeOnlyMode
+      ? 'No verified free AI models responded within the time/quota budget.'
+      : 'All enabled AI providers failed or returned empty/silent response';
 
   recordWorkerActivity({
     category: 'whatsapp',
@@ -3670,42 +3690,83 @@ export async function transcribeAudioBuffer(
   audioBuffer: Buffer,
   mimeType = 'audio/ogg'
 ): Promise<string | null> {
-  const groqKey = await resolveProviderKeyByType(pool, 'groq');
-  if (groqKey) {
-    try {
-      const form = new FormData();
-      const ext = normalizeAudioFormat(mimeType);
-      form.append('file', new Blob([new Uint8Array(audioBuffer)], { type: mimeType }), `voice.${ext}`);
-      form.append('model', 'whisper-large-v3-turbo');
+  const controlCfg = await getAiControlConfig(pool);
 
-      const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${groqKey}` },
-        body: form,
-        signal: AbortSignal.timeout(25_000),
-      });
-      if (res.ok) {
-        const json = (await res.json()) as { text?: string };
-        const text = json.text?.trim();
-        if (text) return text;
+  if (!controlCfg.freeOnlyMode) {
+    const groqKey = await resolveProviderKeyByType(pool, 'groq');
+    if (groqKey) {
+      try {
+        const form = new FormData();
+        const ext = normalizeAudioFormat(mimeType);
+        form.append('file', new Blob([new Uint8Array(audioBuffer)], { type: mimeType }), `voice.${ext}`);
+        form.append('model', 'whisper-large-v3-turbo');
+
+        const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${groqKey}` },
+          body: form,
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (res.ok) {
+          const json = (await res.json()) as { text?: string };
+          const text = json.text?.trim();
+          if (text) return text;
+        }
+      } catch {
+        // fall through to OpenRouter audio models
       }
-    } catch {
-      // fall through to OpenRouter free audio models
     }
   }
 
-  const openrouterKey = await resolveProviderKeyByType(pool, 'openrouter');
+  const openrouterKey = (await resolveProviderKeyByType(pool, 'openrouter')) || (await resolveOpenRouterApiKey(pool));
   if (openrouterKey && audioBuffer.length > 0 && audioBuffer.length <= 8 * 1024 * 1024) {
     await refreshLiveOpenRouterCatalog().catch(() => null);
     const audioFormat = normalizeAudioFormat(mimeType);
     const audioB64 = audioBuffer.toString('base64');
+    const sttDecision = await selectRankedCandidatesForTask(pool, { task: 'speech_transcription' });
+
+    // 1. Try dedicated speech-transcription endpoint models (e.g. fish-audio/transcribe-2-pro:free) if verified free & enabled
+    for (const candidate of sttDecision.rankedCandidates) {
+      if (candidate.apiContract !== 'transcription') continue;
+      if (controlCfg.freeOnlyMode && !candidate.freeVerified) continue;
+      try {
+        const res = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openrouterKey}`,
+            'HTTP-Referer': 'https://ultimatebot.vercel.app',
+            'X-Title': 'Ultimate Bot',
+          },
+          body: JSON.stringify({
+            model: candidate.modelId,
+            input_audio: { data: audioB64, format: audioFormat },
+          }),
+          signal: AbortSignal.timeout(18_000),
+        });
+        recordOpenRouterCall(res.status);
+        if (res.ok) {
+          const json = (await res.json().catch(() => null)) as { text?: string } | null;
+          const text = json?.text?.trim();
+          if (text) return text;
+        }
+      } catch {
+        // try next model
+      }
+    }
+
+    // 2. Fallback to verified free audio-capable chat models
+    const audioChatCandidates = sttDecision.rankedCandidates
+      .filter((c) => c.apiContract !== 'transcription')
+      .map((c) => c.modelId);
     const audioModels = orderModelsWithCooldownAwareness(
       openrouterKey,
-      buildOpenRouterModelsToTry('', '', 'audio', openrouterKey),
+      Array.from(new Set([...audioChatCandidates, ...buildOpenRouterModelsToTry('', '', 'audio', openrouterKey)])),
       'audio'
     );
     for (const model of audioModels) {
-      if (isKeyFreeTierOnly(openrouterKey) && !isFreeOpenRouterModel(model)) continue;
+      if ((controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey)) && !isFreeOpenRouterModel(model)) continue;
+      if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') continue;
       const t0 = Date.now();
       try {
         const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
@@ -3737,13 +3798,15 @@ export async function transcribeAudioBuffer(
           }),
           signal: AbortSignal.timeout(18_000),
         });
+        recordOpenRouterCall(res.status);
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
+          recordOpenRouterCall(res.status, errText);
           if (isCreditOrQuotaError(res.status, errText)) {
             if (!isFreeOpenRouterModel(model)) markKeyFreeTierOnly(openrouterKey, 'audio_credit_limit');
             markModelCooldown(openrouterKey, model, 20 * 60_000, 'credit_limit');
           } else if (res.status === 429) {
-            markModelCooldown(openrouterKey, model, 45_000, 'rate_limit');
+            markModelCooldown(openrouterKey, model, 60_000, 'rate_limit');
           } else if (res.status === 404) {
             markModelCooldown(openrouterKey, model, 60 * 60_000, 'model_not_found');
           }
@@ -3762,37 +3825,39 @@ export async function transcribeAudioBuffer(
     }
   }
 
-  const geminiKey = await resolveProviderKeyByType(pool, 'gemini');
-  if (geminiKey) {
-    try {
-      const cleanMime = mimeType.split(';')[0].trim() || 'audio/ogg';
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  { text: 'Transcribe this voice message accurately in its original language. Return only the spoken words.' },
-                  { inlineData: { mimeType: cleanMime, data: audioBuffer.toString('base64') } },
-                ],
-              },
-            ],
-          }),
-          signal: AbortSignal.timeout(25_000),
+  if (!controlCfg.freeOnlyMode) {
+    const geminiKey = await resolveProviderKeyByType(pool, 'gemini');
+    if (geminiKey) {
+      try {
+        const cleanMime = mimeType.split(';')[0].trim() || 'audio/ogg';
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [
+                {
+                  parts: [
+                    { text: 'Transcribe this voice message accurately in its original language. Return only the spoken words.' },
+                    { inlineData: { mimeType: cleanMime, data: audioBuffer.toString('base64') } },
+                  ],
+                },
+              ],
+            }),
+            signal: AbortSignal.timeout(25_000),
+          }
+        );
+        if (res.ok) {
+          const json = (await res.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+          if (text) return text;
         }
-      );
-      if (res.ok) {
-        const json = (await res.json()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        const text = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        if (text) return text;
+      } catch {
+        // ignore Gemini transcription failure
       }
-    } catch {
-      // ignore Gemini transcription failure
     }
   }
 
@@ -3800,8 +3865,49 @@ export async function transcribeAudioBuffer(
 }
 
 export async function synthesizeSpeechBuffer(pool: Pool, text: string): Promise<Buffer | null> {
+  if (!text.trim()) return null;
+  const controlCfg = await getAiControlConfig(pool);
+
+  const openrouterKey = (await resolveProviderKeyByType(pool, 'openrouter')) || (await resolveOpenRouterApiKey(pool));
+  if (openrouterKey) {
+    const ttsDecision = await selectRankedCandidatesForTask(pool, { task: 'text_to_speech' });
+    for (const candidate of ttsDecision.rankedCandidates) {
+      if (controlCfg.freeOnlyMode && !candidate.freeVerified) continue;
+      try {
+        const res = await fetch('https://openrouter.ai/api/v1/audio/speech', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${openrouterKey}`,
+            'HTTP-Referer': 'https://ultimatebot.vercel.app',
+            'X-Title': 'Ultimate Bot',
+          },
+          body: JSON.stringify({
+            model: candidate.modelId,
+            input: text.slice(0, 1200),
+            voice: 'alloy',
+            response_format: 'mp3',
+          }),
+          signal: AbortSignal.timeout(18_000),
+        });
+        recordOpenRouterCall(res.status);
+        if (!res.ok) continue;
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (isValidAudioBuffer(buf).valid) {
+          return buf;
+        }
+      } catch {
+        // try next free TTS model
+      }
+    }
+  }
+
+  if (controlCfg.freeOnlyMode) {
+    return null;
+  }
+
   const openaiKey = await resolveProviderKeyByType(pool, 'openai');
-  if (!openaiKey || !text.trim()) return null;
+  if (!openaiKey) return null;
   try {
     const res = await fetch('https://api.openai.com/v1/audio/speech', {
       method: 'POST',
@@ -3819,7 +3925,8 @@ export async function synthesizeSpeechBuffer(pool: Pool, text: string): Promise<
     });
     if (!res.ok) return null;
     const ab = await res.arrayBuffer();
-    return ab.byteLength > 0 ? Buffer.from(ab) : null;
+    const buf = Buffer.from(ab);
+    return isValidAudioBuffer(buf).valid ? buf : null;
   } catch {
     return null;
   }
@@ -3868,127 +3975,142 @@ export async function generateOrEditImageBuffer(
     return { ok: false, error: 'Please provide an image description or edit instruction.' };
   }
   const cleanMime = (params.sourceMimeType || 'image/jpeg').split(';')[0].trim() || 'image/jpeg';
+  const controlCfg = await getAiControlConfig(pool);
 
-  // 1. Gemini native image generation / editing
-  const geminiKey = await resolveProviderKeyByType(pool, 'gemini');
-  if (geminiKey) {
-    const geminiModels = ['gemini-2.5-flash-image', 'gemini-2.0-flash-exp-image-generation'];
-    for (const model of geminiModels) {
-      try {
-        const parts: Array<Record<string, unknown>> = [{ text: cleanPrompt }];
-        if (params.sourceImageBuffer && params.sourceImageBuffer.length > 0) {
-          parts.push({
-            inlineData: {
-              mimeType: cleanMime,
-              data: params.sourceImageBuffer.toString('base64'),
-            },
-          });
-        }
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts }],
-              generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
-            }),
-            signal: AbortSignal.timeout(45_000),
+  // Paid external providers ONLY when admin explicitly turns OFF Free-Only mode
+  if (!controlCfg.freeOnlyMode) {
+    // 1. Gemini native image generation / editing
+    const geminiKey = await resolveProviderKeyByType(pool, 'gemini');
+    if (geminiKey) {
+      const geminiModels = ['gemini-2.5-flash-image', 'gemini-2.0-flash-exp-image-generation'];
+      for (const model of geminiModels) {
+        try {
+          const parts: Array<Record<string, unknown>> = [{ text: cleanPrompt }];
+          if (params.sourceImageBuffer && params.sourceImageBuffer.length > 0) {
+            parts.push({
+              inlineData: {
+                mimeType: cleanMime,
+                data: params.sourceImageBuffer.toString('base64'),
+              },
+            });
           }
-        );
-        if (!res.ok) continue;
-        const json = (await res.json()) as {
-          candidates?: Array<{
-            content?: {
-              parts?: Array<{
-                text?: string;
-                inlineData?: { mimeType?: string; data?: string };
-              }>;
-            };
-          }>;
-        };
-        const outParts = json.candidates?.[0]?.content?.parts ?? [];
-        const imgPart = outParts.find((p) => p.inlineData?.data);
-        if (imgPart?.inlineData?.data) {
-          const textCaption = outParts.find((p) => p.text?.trim())?.text?.trim();
-          return {
-            ok: true,
-            buffer: Buffer.from(imgPart.inlineData.data, 'base64'),
-            mimeType: imgPart.inlineData.mimeType || 'image/png',
-            caption: textCaption,
-            provider: `Gemini (${model})`,
-          };
-        }
-      } catch {
-        // try next Gemini image model
-      }
-    }
-  }
-
-  // 2. OpenAI Images API (generations / edits)
-  const openaiKey = await resolveProviderKeyByType(pool, 'openai');
-  if (openaiKey) {
-    try {
-      if (params.sourceImageBuffer && params.sourceImageBuffer.length > 0) {
-        const form = new FormData();
-        const ext = cleanMime.includes('png') ? 'png' : cleanMime.includes('webp') ? 'webp' : 'jpg';
-        form.append('model', 'gpt-image-1');
-        form.append('prompt', cleanPrompt);
-        form.append('image', new Blob([new Uint8Array(params.sourceImageBuffer)], { type: cleanMime }), `source.${ext}`);
-        const res = await fetch('https://api.openai.com/v1/images/edits', {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${openaiKey}` },
-          body: form,
-          signal: AbortSignal.timeout(45_000),
-        });
-        if (res.ok) {
-          const json = (await res.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
-          const b64 = json.data?.[0]?.b64_json;
-          if (b64) {
-            return { ok: true, buffer: Buffer.from(b64, 'base64'), mimeType: 'image/png', provider: 'OpenAI (gpt-image-1)' };
-          }
-        }
-      } else {
-        for (const model of ['gpt-image-1', 'dall-e-3']) {
-          const bodyPayload: Record<string, unknown> = {
-            model,
-            prompt: cleanPrompt,
-            size: '1024x1024',
-          };
-          if (model === 'dall-e-3') bodyPayload.response_format = 'b64_json';
-          const res = await fetch('https://api.openai.com/v1/images/generations', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${openaiKey}`,
-            },
-            body: JSON.stringify(bodyPayload),
-            signal: AbortSignal.timeout(45_000),
-          });
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(geminiKey)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts }],
+                generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+              }),
+              signal: AbortSignal.timeout(45_000),
+            }
+          );
           if (!res.ok) continue;
-          const json = (await res.json()) as { data?: Array<{ b64_json?: string; revised_prompt?: string }> };
-          const b64 = json.data?.[0]?.b64_json;
-          if (b64) {
+          const json = (await res.json()) as {
+            candidates?: Array<{
+              content?: {
+                parts?: Array<{
+                  text?: string;
+                  inlineData?: { mimeType?: string; data?: string };
+                }>;
+              };
+            }>;
+          };
+          const outParts = json.candidates?.[0]?.content?.parts ?? [];
+          const imgPart = outParts.find((p) => p.inlineData?.data);
+          if (imgPart?.inlineData?.data) {
+            const textCaption = outParts.find((p) => p.text?.trim())?.text?.trim();
             return {
               ok: true,
-              buffer: Buffer.from(b64, 'base64'),
-              mimeType: 'image/png',
-              provider: `OpenAI (${model})`,
+              buffer: Buffer.from(imgPart.inlineData.data, 'base64'),
+              mimeType: imgPart.inlineData.mimeType || 'image/png',
+              caption: textCaption,
+              provider: `Gemini (${model})`,
             };
           }
+        } catch {
+          // try next Gemini image model
         }
       }
-    } catch {
-      // fall through to OpenRouter
+    }
+
+    // 2. OpenAI Images API (generations / edits)
+    const openaiKey = await resolveProviderKeyByType(pool, 'openai');
+    if (openaiKey) {
+      try {
+        if (params.sourceImageBuffer && params.sourceImageBuffer.length > 0) {
+          const form = new FormData();
+          const ext = cleanMime.includes('png') ? 'png' : cleanMime.includes('webp') ? 'webp' : 'jpg';
+          form.append('model', 'gpt-image-1');
+          form.append('prompt', cleanPrompt);
+          form.append('image', new Blob([new Uint8Array(params.sourceImageBuffer)], { type: cleanMime }), `source.${ext}`);
+          const res = await fetch('https://api.openai.com/v1/images/edits', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${openaiKey}` },
+            body: form,
+            signal: AbortSignal.timeout(45_000),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
+            const b64 = json.data?.[0]?.b64_json;
+            if (b64) {
+              return { ok: true, buffer: Buffer.from(b64, 'base64'), mimeType: 'image/png', provider: 'OpenAI (gpt-image-1)' };
+            }
+          }
+        } else {
+          for (const model of ['gpt-image-1', 'dall-e-3']) {
+            const bodyPayload: Record<string, unknown> = {
+              model,
+              prompt: cleanPrompt,
+              size: '1024x1024',
+            };
+            if (model === 'dall-e-3') bodyPayload.response_format = 'b64_json';
+            const res = await fetch('https://api.openai.com/v1/images/generations', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${openaiKey}`,
+              },
+              body: JSON.stringify(bodyPayload),
+              signal: AbortSignal.timeout(45_000),
+            });
+            if (!res.ok) continue;
+            const json = (await res.json()) as { data?: Array<{ b64_json?: string; revised_prompt?: string }> };
+            const b64 = json.data?.[0]?.b64_json;
+            if (b64) {
+              return {
+                ok: true,
+                buffer: Buffer.from(b64, 'base64'),
+                mimeType: 'image/png',
+                provider: `OpenAI (${model})`,
+              };
+            }
+          }
+        }
+      } catch {
+        // fall through to OpenRouter
+      }
     }
   }
 
-  // 3. OpenRouter multi-model image generation/editing fallback (checks free catalog + credit shield)
-  const openrouterKey = await resolveProviderKeyByType(pool, 'openrouter');
+  // 3. OpenRouter image generation (strictly verified free-only models when freeOnlyMode is true)
+  const openrouterKey = (await resolveProviderKeyByType(pool, 'openrouter')) || (await resolveOpenRouterApiKey(pool));
   if (openrouterKey) {
     const catalog = await refreshLiveOpenRouterCatalog().catch(() => null);
-    const freeImgOut = catalog?.imageOutputFreeIds ?? [];
-    const keyFreeOnly = isKeyFreeTierOnly(openrouterKey);
+    const registryImageGen = await listRegistryModels(pool, {
+      onlyFreeVerified: controlCfg.freeOnlyMode,
+      excludeRemoved: true,
+      contract: 'image_gen',
+    }).catch(() => []);
+    const freeImgOut = Array.from(
+      new Set([
+        ...registryImageGen.filter((r) => r.adminEnabled && r.freeVerified).map((r) => r.modelId),
+        ...(catalog?.imageOutputFreeIds ?? []).filter((id) => isFreeVariantSlug(id)),
+      ])
+    );
+
+    const keyFreeOnly = controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey);
     const candidateImgModels = keyFreeOnly
       ? freeImgOut
       : Array.from(
@@ -4016,7 +4138,7 @@ export async function generateOrEditImageBuffer(
     const orImageModels = orderModelsWithCooldownAwareness(openrouterKey, candidateImgModels, 'image');
 
     for (const imgModel of orImageModels) {
-      if (isKeyFreeTierOnly(openrouterKey) && !isFreeOpenRouterModel(imgModel)) continue;
+      if ((controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey)) && !isFreeOpenRouterModel(imgModel)) continue;
       try {
         const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
           method: 'POST',
@@ -4033,13 +4155,15 @@ export async function generateOrEditImageBuffer(
           }),
           signal: AbortSignal.timeout(35_000),
         });
+        recordOpenRouterCall(res.status);
         if (!res.ok) {
           const errText = await res.text().catch(() => '');
+          recordOpenRouterCall(res.status, errText);
           if (isCreditOrQuotaError(res.status, errText)) {
             if (!isFreeOpenRouterModel(imgModel)) markKeyFreeTierOnly(openrouterKey, 'image_gen_credit_limit');
             markModelCooldown(openrouterKey, imgModel, 20 * 60_000, 'credit_limit');
           } else if (res.status === 429) {
-            markModelCooldown(openrouterKey, imgModel, 45_000, 'rate_limit');
+            markModelCooldown(openrouterKey, imgModel, 60_000, 'rate_limit');
           } else if (res.status === 404) {
             markModelCooldown(openrouterKey, imgModel, 60 * 60_000, 'model_not_found');
           }
@@ -4078,7 +4202,9 @@ export async function generateOrEditImageBuffer(
 
   return {
     ok: false,
-    error: 'Image generation/editing requires an active Gemini, OpenAI, or OpenRouter image-capable API key.',
+    error: controlCfg.freeOnlyMode
+      ? 'No free AI image generation models are currently verified on OpenRouter while Free-Only mode is active.'
+      : 'Image generation/editing requires an active Gemini, OpenAI, or OpenRouter image-capable API key.',
   };
 }
 
@@ -4364,17 +4490,47 @@ export async function runBotDryRunTest(
   const messages = [{ role: 'system' as const, content: systemContent }, { role: 'user' as const, content: raw }];
 
   await refreshLiveOpenRouterCatalog().catch(() => null);
+  const controlCfg = await getAiControlConfig(pool);
+  const dryTask = detectAiTaskType({ text: raw, mediaModality: 'text' });
+  const drySelector = await selectRankedCandidatesForTask(pool, {
+    task: dryTask,
+    userId: userId || undefined,
+    requireChatEndpoint: true,
+  });
+  const registryAll = await listRegistryModels(pool, { excludeRemoved: false }).catch(() => []);
+  const regMap = new Map(registryAll.map((r) => [r.modelId.toLowerCase(), r]));
+
+  const allowedProviders = candidates.filter((p) => {
+    if (!controlCfg.freeOnlyMode) return true;
+    return p.provider_type.toLowerCase() === 'openrouter';
+  });
+  if (controlCfg.freeOnlyMode && allowedProviders.length === 0) {
+    const orKey = await resolveOpenRouterApiKey(pool).catch(() => '');
+    if (orKey) {
+      allowedProviders.push({
+        id: 'openrouter-free-selector',
+        name: 'OpenRouter Free Pool',
+        provider_type: 'openrouter',
+        base_url: 'https://openrouter.ai/api/v1',
+        encrypted_api_key: encryptWorkerSecret(orKey),
+        default_model: drySelector.candidateIds[0] || 'openrouter/free',
+        priority: 1,
+      });
+    }
+  }
+
+  const dryPoolOpenRouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
   const triedKeyModelPairs = new Set<string>();
 
-  for (const p of candidates) {
+  for (const p of allowedProviders) {
     const primaryModel =
       (preferredProviderId === p.id || (p.provider_type === 'openrouter' && Boolean(cfg.model_id?.includes('/')))) &&
       cfg.model_id &&
       cfg.model_id !== 'auto'
         ? cfg.model_id
-        : p.default_model;
+        : drySelector.candidateIds[0] || p.default_model;
 
-    const apiKeys = resolveApiKeyCandidatesForRow(p, providersRes.rows);
+    const apiKeys = resolveApiKeyCandidatesForRow(p, providersRes.rows, dryPoolOpenRouterKeys);
     if (apiKeys.length === 0) {
       attempts.push({ name: p.name, model: primaryModel, ok: false, latencyMs: 0, error: 'Missing API key' });
       continue;
@@ -4386,14 +4542,26 @@ export async function runBotDryRunTest(
     } | null = null;
 
     for (const apiKey of apiKeys) {
+      const legacyModels = buildOpenRouterModelsToTry(primaryModel, p.default_model, 'text', apiKey);
       const rawModels =
         p.provider_type === 'openrouter'
-          ? buildOpenRouterModelsToTry(primaryModel, p.default_model, 'text', apiKey)
+          ? Array.from(new Set([...drySelector.candidateIds, ...legacyModels]))
           : Array.from(new Set([primaryModel, p.default_model].filter(Boolean)));
-      const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, 'text');
+      const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, 'text').filter((model) => {
+        if (p.provider_type !== 'openrouter') return !controlCfg.freeOnlyMode;
+        const reg = regMap.get(model.toLowerCase()) || null;
+        if (controlCfg.freeOnlyMode) {
+          if (!isFreeVariantSlug(model)) return false;
+          if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
+            return false;
+          }
+        }
+        if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') return false;
+        return true;
+      });
       for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
         const model = modelsToTry[mIdx];
-        if (p.provider_type === 'openrouter' && isKeyFreeTierOnly(apiKey) && !isFreeOpenRouterModel(model)) {
+        if (p.provider_type === 'openrouter' && (controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) {
           continue;
         }
         const pairKey = cooldownKey(apiKey, model);
@@ -4418,20 +4586,20 @@ export async function runBotDryRunTest(
             body: JSON.stringify({ model, messages, max_tokens: 400 }),
             signal: AbortSignal.timeout(mIdx === 0 ? 18_000 : 12_000),
           });
+          if (p.provider_type === 'openrouter') recordOpenRouterCall(res.status, undefined, apiKey, pool);
           const stepMs = Date.now() - t0;
           if (!res.ok) {
             const errText = await res.text().catch(() => '');
+            if (p.provider_type === 'openrouter') recordOpenRouterCall(res.status, errText, apiKey, pool);
             if (isCreditOrQuotaError(res.status, errText)) {
               if (p.provider_type === 'openrouter' && !isFreeOpenRouterModel(model)) {
                 markKeyFreeTierOnly(apiKey, 'dry_run_credit_limit');
-                triggerBackgroundAiSelfHeal(pool, 'dry_run_402');
               }
               markModelCooldown(apiKey, model, 20 * 60_000, 'credit_limit');
             } else if (res.status === 429) {
-              markModelCooldown(apiKey, model, 45_000, 'rate_limit');
+              markModelCooldown(apiKey, model, 60_000, 'rate_limit');
             } else if (res.status === 404) {
               markModelCooldown(apiKey, model, 60 * 60_000, 'model_not_found');
-              triggerBackgroundAiSelfHeal(pool, 'dry_run_404');
             }
             attempts.push({
               name: p.name,
@@ -4441,6 +4609,13 @@ export async function runBotDryRunTest(
               error: `HTTP ${res.status}: ${errText.slice(0, 140)}`,
             });
             if (isAuthKeyError(res.status, errText)) break;
+            if (
+              p.provider_type === 'openrouter' &&
+              res.status === 429 &&
+              /per[- ]?day|daily|requests per day/i.test(errText)
+            ) {
+              break;
+            }
             continue;
           }
           const json = (await res.json()) as {
@@ -4490,7 +4665,9 @@ export async function runBotDryRunTest(
   return {
     ok: false,
     mode: 'ai',
-    error: 'All enabled AI workers failed or have no API key yet.',
+    error: controlCfg.freeOnlyMode
+      ? 'No verified free AI workers responded cleanly (Free-Only mode is active).'
+      : 'All enabled AI workers failed or have no API key yet.',
     latencyMs: Date.now() - startedAt,
     warning,
     attempts,

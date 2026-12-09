@@ -356,8 +356,136 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
         .query(`ALTER TABLE whatsapp_status_items ADD COLUMN IF NOT EXISTS reacted_emoji TEXT`)
         .catch(() => {});
       await pool
-        .query(`ALTER TABLE whatsapp_status_items ADD COLUMN IF NOT EXISTS reacted_at TIMESTAMPTZ`)
+        .query(`ALTER TABLE bot_user_settings ADD COLUMN IF NOT EXISTS ai_selection_mode TEXT NOT NULL DEFAULT 'auto'`)
         .catch(() => {});
+      await pool
+        .query(`ALTER TABLE bot_user_settings ADD COLUMN IF NOT EXISTS ai_task_models JSONB NOT NULL DEFAULT '{}'::jsonb`)
+        .catch(() => {});
+      await pool
+        .query(`ALTER TABLE bot_user_settings ADD COLUMN IF NOT EXISTS ai_last_switch JSONB`)
+        .catch(() => {});
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS openrouter_model_registry (
+          model_id TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL,
+          provider_slug TEXT NOT NULL,
+          description TEXT,
+          input_modalities JSONB NOT NULL DEFAULT '[]'::jsonb,
+          output_modalities JSONB NOT NULL DEFAULT '[]'::jsonb,
+          supported_parameters JSONB NOT NULL DEFAULT '[]'::jsonb,
+          context_length INTEGER NOT NULL DEFAULT 0,
+          pricing_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+          is_free_variant BOOLEAN NOT NULL DEFAULT false,
+          is_zero_priced BOOLEAN NOT NULL DEFAULT false,
+          free_verified BOOLEAN NOT NULL DEFAULT false,
+          free_verification_note TEXT,
+          in_standard_endpoint BOOLEAN NOT NULL DEFAULT false,
+          in_all_modalities_endpoint BOOLEAN NOT NULL DEFAULT false,
+          is_initial_candidate BOOLEAN NOT NULL DEFAULT false,
+          api_contract TEXT NOT NULL DEFAULT 'chat',
+          task_capabilities JSONB NOT NULL DEFAULT '[]'::jsonb,
+          status TEXT NOT NULL DEFAULT 'AVAILABLE',
+          admin_enabled BOOLEAN NOT NULL DEFAULT true,
+          preferred_rank INTEGER,
+          fallback_priority INTEGER NOT NULL DEFAULT 100,
+          first_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          removed_at TIMESTAMPTZ,
+          last_tested_at TIMESTAMPTZ,
+          last_success_at TIMESTAMPTZ,
+          last_latency_ms INTEGER,
+          last_http_status INTEGER,
+          last_failure_reason TEXT,
+          test_category TEXT,
+          success_count INTEGER NOT NULL DEFAULT 0,
+          fail_count INTEGER NOT NULL DEFAULT 0,
+          consecutive_failures INTEGER NOT NULL DEFAULT 0,
+          cooldown_until TIMESTAMPTZ,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_openrouter_registry_status_free
+        ON openrouter_model_registry (status, free_verified, admin_enabled)
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_model_test_history (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          model_id TEXT NOT NULL,
+          test_category TEXT NOT NULL,
+          endpoint_used TEXT NOT NULL,
+          status TEXT NOT NULL,
+          ok BOOLEAN NOT NULL DEFAULT false,
+          http_status INTEGER,
+          latency_ms INTEGER,
+          pricing_snapshot JSONB,
+          response_preview TEXT,
+          error_reason TEXT,
+          triggered_by TEXT NOT NULL DEFAULT 'scheduler',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_model_test_history_created
+        ON ai_model_test_history (created_at DESC)
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_model_test_history_model
+        ON ai_model_test_history (model_id, created_at DESC)
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_catalog_audit_log (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          event_type TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          details JSONB,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_catalog_audit_log_created
+        ON ai_catalog_audit_log (created_at DESC)
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS openrouter_api_keys (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          label TEXT NOT NULL,
+          key_hash TEXT NOT NULL UNIQUE,
+          masked_key TEXT NOT NULL,
+          encrypted_api_key TEXT NOT NULL,
+          enabled BOOLEAN NOT NULL DEFAULT true,
+          priority INTEGER NOT NULL DEFAULT 10,
+          status TEXT NOT NULL DEFAULT 'UNTESTED',
+          is_free_tier BOOLEAN NOT NULL DEFAULT true,
+          daily_used INTEGER,
+          daily_limit INTEGER,
+          daily_remaining INTEGER,
+          usage_total DOUBLE PRECISION,
+          usage_daily DOUBLE PRECISION,
+          limit_amount DOUBLE PRECISION,
+          limit_remaining DOUBLE PRECISION,
+          last_http_status INTEGER,
+          last_error TEXT,
+          last_checked_at TIMESTAMPTZ,
+          last_used_at TIMESTAMPTZ,
+          cooldown_until TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_openrouter_api_keys_active
+        ON openrouter_api_keys (enabled, status, priority, daily_remaining)
+      `);
 
       schemaEnsured = true;
     } catch (err) {

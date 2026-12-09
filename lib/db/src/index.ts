@@ -5,13 +5,43 @@ import * as schema from "./schema";
 const { Pool } = pg;
 
 const connectionString = process.env.NEON_DATABASE_URL || process.env.DATABASE_URL;
-if (!connectionString) {
-  throw new Error(
-    "NEON_DATABASE_URL must be set. Did you forget to configure the Neon database?",
-  );
+
+const mockPool = {
+  query: async () => ({ rows: [], rowCount: 0 }),
+  connect: async () => ({
+    query: async () => ({ rows: [], rowCount: 0 }),
+    release: () => {},
+  }),
+  end: async () => {},
+} as unknown as pg.Pool;
+
+let pool: pg.Pool = mockPool;
+let db: ReturnType<typeof drizzle<typeof schema>>;
+
+try {
+  if (!connectionString) {
+    throw new Error("NEON_DATABASE_URL / DATABASE_URL is not configured");
+  }
+  pool = new Pool({ connectionString });
+  db = drizzle(pool, { schema });
+} catch {
+  console.warn("[AI Studio] Database not connected — using mock");
+  pool = mockPool;
+  const noOp = {
+    findMany: async () => [],
+    findFirst: async () => null,
+    findUnique: async () => null,
+    create: async (d: { data?: unknown }) => d?.data ?? {},
+    update: async (d: { data?: unknown }) => d?.data ?? {},
+    delete: async () => ({}),
+  };
+  db = new Proxy({} as ReturnType<typeof drizzle<typeof schema>>, {
+    get: (_, prop) =>
+      prop === "query"
+        ? new Proxy({}, { get: () => noOp })
+        : async () => [],
+  });
 }
 
-export const pool = new Pool({ connectionString });
-export const db = drizzle(pool, { schema });
-
+export { pool, db };
 export * from "./schema";

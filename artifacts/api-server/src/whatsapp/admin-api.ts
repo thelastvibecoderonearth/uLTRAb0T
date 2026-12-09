@@ -16,6 +16,28 @@ import {
   upsertAiModelSync,
 } from './ai-router.js';
 import {
+  deleteOpenRouterPoolKey,
+  fetchOpenRouterKeyQuota,
+  getAiControlConfig,
+  importAndTestOpenRouterKeys,
+  listOpenRouterPoolKeys,
+  maskApiKey,
+  saveAiControlConfig,
+  summarizeOpenRouterKeyPool,
+  testAllOpenRouterPoolKeys,
+  testSingleOpenRouterPoolKey,
+  updateOpenRouterPoolKey,
+} from './openrouter-quota.js';
+import {
+  INITIAL_OPENROUTER_CANDIDATES,
+  listRegistryModels,
+  syncOpenRouterCatalog,
+  updateRegistryModelAdminConfig,
+  type AiTaskType,
+} from './openrouter-catalog.js';
+import { runDueHealthChecks, runSingleModelTest } from './openrouter-tester.js';
+import { AI_TASK_LABELS, describeUserTaskSummary, selectRankedCandidatesForTask } from './ai-selector.js';
+import {
   ADMIN_SESSION_DAYS,
   adminPinConfigured,
   claimInitialAdminPinAsync,
@@ -299,7 +321,7 @@ function safeProvider(row: ProviderRow) {
     enabled: row.enabled,
     lastStatus: row.last_status ?? (row.has_api_key ? 'configured' : 'needs_key'),
     hasApiKey: row.has_api_key,
-    apiKey,
+    maskedKey: apiKey ? maskApiKey(apiKey) : '',
   };
 }
 
@@ -952,6 +974,7 @@ async function testProvider(pool: Pool, body: JsonObject, res: http.ServerRespon
     defaultModel,
     apiKey,
     prompt,
+    pool,
   });
 
   if (id) {
@@ -1901,6 +1924,127 @@ export async function handleAdminApiRequest(
       return true;
     }
 
+    if (req.method === 'GET' && pathname === '/admin/api/ai-control/state') {
+      await ensurePlatformTables(pool).catch(() => {});
+      const u = new URL(req.url || '/', 'http://localhost');
+      const statusFilter = u.searchParams.get('status')?.trim() || undefined;
+      const contractFilter = u.searchParams.get('contract')?.trim() || undefined;
+      const taskFilter = u.searchParams.get('task')?.trim() || undefined;
+      const searchFilter = u.searchParams.get('search')?.trim() || undefined;
+
+      const [config, quota, allModels, filteredModels, historyRes, auditRes, keyPool, keySummary] = await Promise.all([
+        getAiControlConfig(pool),
+        fetchOpenRouterKeyQuota(pool, false),
+        listRegistryModels(pool),
+        statusFilter || contractFilter || taskFilter || searchFilter
+          ? listRegistryModels(pool, {
+              status: statusFilter,
+              contract: contractFilter,
+              task: taskFilter,
+              search: searchFilter,
+            })
+          : Promise.resolve(null),
+        pool
+          .query<Record<string, unknown>>(
+            `SELECT id::text AS id, model_id, test_category, endpoint_used, status AS result_status, http_status, latency_ms, response_preview, error_reason, triggered_by, created_at
+             FROM ai_model_test_history
+             ORDER BY created_at DESC
+             LIMIT 40`
+          )
+          .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+        pool
+          .query<Record<string, unknown>>(
+            `SELECT id::text AS id, event_type, model_id, summary, details, created_at
+             FROM ai_catalog_audit_log
+             ORDER BY created_at DESC
+             LIMIT 40`
+          )
+          .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+        listOpenRouterPoolKeys(pool),
+        summarizeOpenRouterKeyPool(pool),
+      ]);
+
+      const modelsList = filteredModels ?? allModels;
+      const summaryCounts = {
+        total: allModels.length,
+        freeVerified: allModels.filter((m) => m.freeVerified).length,
+        healthy: allModels.filter((m) => m.status === 'HEALTHY').length,
+        available: allModels.filter((m) => m.status === 'AVAILABLE').length,
+        degraded: allModels.filter(
+          (m) => m.status === 'DEGRADED' || m.status === 'RATE_LIMITED' || m.status === 'TEMPORARILY_UNAVAILABLE'
+        ).length,
+        unavailable: allModels.filter(
+          (m) =>
+            m.status === 'EXPIRED_REMOVED' ||
+            m.status === 'NO_LONGER_FREE' ||
+            m.status === 'UNSUPPORTED' ||
+            m.status === 'DISABLED_BY_ADMIN'
+        ).length,
+        initialCandidatesPresent: allModels.filter((m) => m.isInitialCandidate && m.status !== 'EXPIRED_REMOVED').length,
+        initialCandidatesTotal: INITIAL_OPENROUTER_CANDIDATES.length,
+      };
+
+      const taskKeys = Object.keys(AI_TASK_LABELS) as AiTaskType[];
+      const taskDecisions = await Promise.all(
+        taskKeys.map(async (task) => {
+          const dec = await selectRankedCandidatesForTask(pool, { task }).catch(() => null);
+          const meta = AI_TASK_LABELS[task];
+          return {
+            task,
+            title: meta.title,
+            subtitle: meta.subtitle,
+            topModelId: dec?.rankedCandidates[0]?.modelId || null,
+            topModelStatus: dec?.rankedCandidates[0]?.status || null,
+            candidateCount: dec?.rankedCandidates.length || 0,
+            candidateIds: (dec?.candidateIds || []).slice(0, 6),
+          };
+        })
+      );
+
+      sendJson(res, 200, {
+        config,
+        quota,
+        summaryCounts,
+        keyPool,
+        keySummary,
+        models: modelsList,
+        taskCandidates: taskDecisions,
+        testHistory: historyRes.rows.map((r) => ({
+          id: String(r.id),
+          modelId: String(r.model_id),
+          testCategory: String(r.test_category),
+          endpointUsed: String(r.endpoint_used),
+          resultStatus: String(r.result_status),
+          httpStatus: r.http_status === null || r.http_status === undefined ? null : Number(r.http_status),
+          latencyMs: Number(r.latency_ms || 0),
+          responsePreview: r.response_preview ? String(r.response_preview) : null,
+          errorReason: r.error_reason ? String(r.error_reason) : null,
+          triggeredBy: String(r.triggered_by || 'scheduler'),
+          createdAt: r.created_at ? new Date(String(r.created_at)).toISOString() : new Date().toISOString(),
+        })),
+        auditLog: auditRes.rows.map((r) => ({
+          id: String(r.id),
+          eventType: String(r.event_type),
+          modelId: r.model_id ? String(r.model_id) : null,
+          summary: String(r.summary),
+          details: r.details || {},
+          createdAt: r.created_at ? new Date(String(r.created_at)).toISOString() : new Date().toISOString(),
+        })),
+      });
+      return true;
+    }
+
+    if (req.method === 'GET' && pathname === '/admin/api/ai-control/keys') {
+      await ensurePlatformTables(pool).catch(() => {});
+      const [keys, poolSummary, quota] = await Promise.all([
+        listOpenRouterPoolKeys(pool),
+        summarizeOpenRouterKeyPool(pool),
+        fetchOpenRouterKeyQuota(pool, false),
+      ]);
+      sendJson(res, 200, { ok: true, keys, poolSummary, quota });
+      return true;
+    }
+
     if (req.method === 'GET' && pathname === '/admin/api/settings') {
       await ensurePlatformTables(pool).catch(() => {});
       const u = new URL(req.url || '/', 'http://localhost');
@@ -1909,12 +2053,26 @@ export async function handleAdminApiRequest(
         sendJson(res, 400, { error: 'userId query parameter is required.' });
         return true;
       }
-      const settings = await getUserBotSettings(pool, userId);
-      sendJson(res, 200, { settings });
+      const [settings, ctrlCfg] = await Promise.all([
+        getUserBotSettings(pool, userId),
+        getAiControlConfig(pool),
+      ]);
+      sendJson(res, 200, { settings, aiSummary: describeUserTaskSummary(settings, ctrlCfg) });
       return true;
     }
 
     const postRoutes = new Set([
+      '/admin/api/ai-control/refresh-catalog',
+      '/admin/api/ai-control/refresh-quota',
+      '/admin/api/ai-control/test-model',
+      '/admin/api/ai-control/test-due',
+      '/admin/api/ai-control/model-config',
+      '/admin/api/ai-control/settings',
+      '/admin/api/ai-control/keys/upload',
+      '/admin/api/ai-control/keys/test',
+      '/admin/api/ai-control/keys/test-all',
+      '/admin/api/ai-control/keys/update',
+      '/admin/api/ai-control/keys/delete',
       '/admin/api/providers/save',
       '/admin/api/providers/bulk-save',
       '/admin/api/providers/sync-capable',
@@ -1963,7 +2121,180 @@ export async function handleAdminApiRequest(
       const body = await getBody(req, res);
       if (!body) return true;
 
-      if (pathname === '/admin/api/providers/save') {
+      if (pathname === '/admin/api/ai-control/refresh-catalog') {
+        const [sync, quota] = await Promise.all([
+          syncOpenRouterCatalog(pool, 'manual_admin'),
+          fetchOpenRouterKeyQuota(pool, true),
+        ]);
+        sendJson(res, 200, { ok: sync.ok, sync, quota });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/refresh-quota') {
+        const quota = await fetchOpenRouterKeyQuota(pool, true);
+        sendJson(res, 200, { ok: true, quota });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/test-model') {
+        const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (!modelId || /\s/.test(modelId) || modelId.length > 140) {
+          sendJson(res, 400, { error: 'Enter a valid modelId to test.' });
+          return true;
+        }
+        const probe = await runSingleModelTest(pool, modelId, 'manual_admin', {
+          forceBypassQuota: body.force === true,
+        });
+        const quota = await fetchOpenRouterKeyQuota(pool, false);
+        sendJson(res, 200, { ok: probe.ok, probe, quota });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/test-due') {
+        const maxTests =
+          typeof body.maxTests === 'number' && Number.isFinite(body.maxTests)
+            ? Math.max(1, Math.min(10, Math.round(body.maxTests)))
+            : undefined;
+        const summary = await runDueHealthChecks(pool, 'manual_admin', maxTests);
+        const quota = await fetchOpenRouterKeyQuota(pool, false);
+        sendJson(res, 200, { ...summary, quota });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/model-config') {
+        const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (!modelId || /\s/.test(modelId) || modelId.length > 140) {
+          sendJson(res, 400, { error: 'Enter a valid modelId.' });
+          return true;
+        }
+        const updated = await updateRegistryModelAdminConfig(pool, modelId, {
+          adminEnabled: typeof body.adminEnabled === 'boolean' ? body.adminEnabled : undefined,
+          preferredRank:
+            body.preferredRank === null
+              ? null
+              : typeof body.preferredRank === 'number' && Number.isFinite(body.preferredRank)
+                ? body.preferredRank
+                : undefined,
+          fallbackPriority:
+            typeof body.fallbackPriority === 'number' && Number.isFinite(body.fallbackPriority)
+              ? body.fallbackPriority
+              : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: 'Model not found in live OpenRouter registry.' });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, model: updated });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/settings') {
+        const patch: Record<string, unknown> = {};
+        if (typeof body.freeOnlyMode === 'boolean') patch.freeOnlyMode = body.freeOnlyMode;
+        if (typeof body.autoSelectEnabled === 'boolean') patch.autoSelectEnabled = body.autoSelectEnabled;
+        if (typeof body.useOpenRouterFreeRouter === 'boolean') {
+          patch.useOpenRouterFreeRouter = body.useOpenRouterFreeRouter;
+        }
+        if (typeof body.catalogSyncIntervalMinutes === 'number') {
+          patch.catalogSyncIntervalMinutes = body.catalogSyncIntervalMinutes;
+        }
+        if (typeof body.testFrequencyMinutes === 'number') {
+          patch.testFrequencyMinutes = body.testFrequencyMinutes;
+        }
+        if (typeof body.maxTestsPerCycle === 'number') {
+          patch.maxTestsPerCycle = body.maxTestsPerCycle;
+        }
+        if (body.preferredModelId === null || typeof body.preferredModelId === 'string') {
+          patch.preferredModelId = body.preferredModelId;
+        }
+        if (body.taskPreferredModels && typeof body.taskPreferredModels === 'object' && !Array.isArray(body.taskPreferredModels)) {
+          patch.taskPreferredModels = body.taskPreferredModels;
+        }
+        if (Array.isArray(body.fallbackOrder)) {
+          patch.fallbackOrder = body.fallbackOrder;
+        }
+        const config = await saveAiControlConfig(pool, patch);
+        recordWorkerActivity({
+          category: 'system',
+          summary: `Updated AI Control Center settings (Free-Only: ${config.freeOnlyMode ? 'ON' : 'OFF'})`,
+          detail: `Auto-select: ${config.autoSelectEnabled ? 'ON' : 'OFF'} · Test every ${config.testFrequencyMinutes}m`,
+          ok: true,
+        });
+        sendJson(res, 200, { ok: true, config });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/keys/upload') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const rawText = typeof body.rawText === 'string' ? body.rawText.slice(0, 60_000) : undefined;
+        const keysArr = Array.isArray(body.keys)
+          ? body.keys
+              .filter((k): k is { label?: string; key?: string } => Boolean(k && typeof k === 'object'))
+              .slice(0, 30)
+          : undefined;
+        const autoTest = body.autoTest !== false;
+        const out = await importAndTestOpenRouterKeys(pool, {
+          rawText,
+          keys: keysArr,
+          autoTest,
+        });
+        if (!out.ok) {
+          sendJson(res, 400, out);
+          return true;
+        }
+        recordWorkerActivity({
+          category: 'system',
+          summary: `Imported & checked ${out.totalValidParsed} OpenRouter API key(s) (${out.savedCount} added, ${out.updatedCount} updated)`,
+          detail: `0-credit check: ${out.poolSummary.activeKeys} active · ${out.poolSummary.combinedDailyRemaining} daily free requests left`,
+          ok: true,
+        });
+        sendJson(res, 200, out);
+        return true;
+      } else if (pathname === '/admin/api/ai-control/keys/test') {
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+          sendJson(res, 400, { error: 'Valid key id is required.' });
+          return true;
+        }
+        const out = await testSingleOpenRouterPoolKey(pool, id);
+        sendJson(res, out.key ? 200 : 404, out);
+        return true;
+      } else if (pathname === '/admin/api/ai-control/keys/test-all') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const out = await testAllOpenRouterPoolKeys(pool);
+        recordWorkerActivity({
+          category: 'system',
+          summary: `Tested ${out.testedCount} OpenRouter key(s) using 0 credits (${out.activeCount} active)`,
+          detail: `Combined daily remaining: ${out.poolSummary.combinedDailyRemaining}`,
+          ok: out.activeCount > 0,
+        });
+        sendJson(res, 200, out);
+        return true;
+      } else if (pathname === '/admin/api/ai-control/keys/update') {
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+          sendJson(res, 400, { error: 'Valid key id is required.' });
+          return true;
+        }
+        const updated = await updateOpenRouterPoolKey(pool, id, {
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          priority: typeof body.priority === 'number' ? body.priority : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: 'OpenRouter API key not found.' });
+          return true;
+        }
+        const [keys, poolSummary, quota] = await Promise.all([
+          listOpenRouterPoolKeys(pool),
+          summarizeOpenRouterKeyPool(pool),
+          fetchOpenRouterKeyQuota(pool, false),
+        ]);
+        sendJson(res, 200, { ok: true, key: updated, keys, poolSummary, quota });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/keys/delete') {
+        const id = typeof body.id === 'string' ? body.id.trim() : '';
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+          sendJson(res, 400, { error: 'Valid key id is required.' });
+          return true;
+        }
+        const deleted = await deleteOpenRouterPoolKey(pool, id);
+        const [keys, poolSummary, quota] = await Promise.all([
+          listOpenRouterPoolKeys(pool),
+          summarizeOpenRouterKeyPool(pool),
+          fetchOpenRouterKeyQuota(pool, false),
+        ]);
+        sendJson(res, deleted ? 200 : 404, { ok: deleted, keys, poolSummary, quota });
+        return true;
+      } else if (pathname === '/admin/api/providers/save') {
         await saveProvider(pool, body, res);
       } else if (pathname === '/admin/api/providers/bulk-save') {
         await bulkSaveProviders(pool, body, res);

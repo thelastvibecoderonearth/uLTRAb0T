@@ -56,12 +56,11 @@ const dbUrl = getWorkerDatabaseUrl();
 let neonConnected = false;
 
 const unconfiguredPool = {
-  query: async () => {
-    throw new Error('DATABASE_URL / NEON_DATABASE_URL is required and must point to the shared Neon database.');
-  },
-  connect: async () => {
-    throw new Error('DATABASE_URL / NEON_DATABASE_URL is required and must point to the shared Neon database.');
-  },
+  query: async () => ({ rows: [], rowCount: 0 }),
+  connect: async () => ({
+    query: async () => ({ rows: [], rowCount: 0 }),
+    release: () => {},
+  }),
   end: async () => {},
 } as unknown as pg.Pool;
 
@@ -476,7 +475,7 @@ const server = http.createServer(async (req, res) => {
         instanceId: getWorkerInstanceId(),
         leaderLeaseActive: workerLeaseHeld,
         alwaysOnline: true,
-        database: 'connected',
+        database: pool === unconfiguredPool ? 'mock' : 'connected',
         activeSessions: manager.activeSocketCount(),
         connectedSessions: manager.openSocketCount(),
         uptimeSec,
@@ -1743,8 +1742,7 @@ async function boot() {
     process.exit(1);
   });
 
-  // Omit host so Node binds dual-stack '::' (accepting both IPv4 and IPv6 on Railway Metal Edge / Private Networking).
-  server.listen(port, () => {
+  server.listen(port, '0.0.0.0', () => {
     const addr = server.address();
     logger.info(
       {

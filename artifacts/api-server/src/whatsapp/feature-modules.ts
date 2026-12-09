@@ -17,6 +17,7 @@ import {
   resolveEnvApiKeyForProvider,
   resolveSharedEncryptedKeyForType,
 } from './ai-router.js';
+import { getAiControlConfig, isProviderAllowedUnderFreeMode, recordOpenRouterCall } from './openrouter-quota.js';
 import { decryptWorkerSecret } from './neon-auth-state.js';
 import { formatIdentityDisplay, isLidIdentifier, normalizePhoneJid, resolveIdentity } from './identity-resolver.js';
 import {
@@ -254,10 +255,18 @@ export async function translateText(pool: Pool, targetLang: string, text: string
     )
     .catch(() => ({ rows: [] as Array<{ base_url: string; default_model: string; provider_type: string; encrypted_api_key: string }> }));
 
+  const ctrlCfg = await getAiControlConfig(pool).catch(() => null);
+  const shieldFreeOnly = ctrlCfg ? ctrlCfg.freeOnlyMode : true;
+
   await refreshLiveOpenRouterCatalog().catch(() => null);
   const dynamicFree = getDynamicFreeModelsForModality('text');
   const triedPairs = new Set<string>();
   for (const p of provRes.rows) {
+    // Strictly block paid non-OpenRouter providers when Free-Only Shield is enabled
+    if (shieldFreeOnly && p.provider_type !== 'openrouter') {
+      continue;
+    }
+
     let key = '';
     try {
       key = p.encrypted_api_key ? decryptWorkerSecret(p.encrypted_api_key) : '';
@@ -270,7 +279,8 @@ export async function translateText(pool: Pool, targetLang: string, text: string
     }
     if (!key) continue;
 
-    const freeOnly = p.provider_type === 'openrouter' && isKeyFreeTierOnly(key);
+    const freeOnly =
+      p.provider_type === 'openrouter' && (shieldFreeOnly || isKeyFreeTierOnly(key));
     const modelsToTry =
       p.provider_type === 'openrouter'
         ? Array.from(
@@ -290,7 +300,12 @@ export async function translateText(pool: Pool, targetLang: string, text: string
     const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
 
     for (const model of healthyFirst) {
-      if (p.provider_type === 'openrouter' && isKeyFreeTierOnly(key) && !isFreeOpenRouterModel(model)) continue;
+      if (
+        p.provider_type === 'openrouter' &&
+        !isProviderAllowedUnderFreeMode(p.provider_type, model, freeOnly)
+      ) {
+        continue;
+      }
       const pairKey = `${key.slice(-8)}::${model}`;
       if (triedPairs.has(pairKey)) continue;
       triedPairs.add(pairKey);
@@ -314,6 +329,7 @@ export async function translateText(pool: Pool, targetLang: string, text: string
           signal: AbortSignal.timeout(12_000),
         });
         if (res.ok) {
+          if (p.provider_type === 'openrouter') recordOpenRouterCall(res.status);
           const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
           const out = json.choices?.[0]?.message?.content?.trim();
           if (out) {
@@ -322,6 +338,7 @@ export async function translateText(pool: Pool, targetLang: string, text: string
           }
         } else {
           const errText = await res.text().catch(() => '');
+          if (p.provider_type === 'openrouter') recordOpenRouterCall(res.status, errText);
           if (isCreditOrQuotaError(res.status, errText)) {
             if (p.provider_type === 'openrouter' && !isFreeOpenRouterModel(model)) {
               markKeyFreeTierOnly(key, 'translate_credit_limit');
