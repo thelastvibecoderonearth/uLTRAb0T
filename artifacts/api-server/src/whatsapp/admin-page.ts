@@ -2472,17 +2472,17 @@ ${sharedStyles}
                 <select id="ctrl-test-freq">
                   <option value="15">Every 15 minutes (only if quota allows)</option>
                   <option value="60">Every 1 hour</option>
-                  <option value="360" selected>Every 6 hours (Recommended)</option>
+                  <option value="360">Every 6 hours</option>
                   <option value="720">Every 12 hours</option>
-                  <option value="1440">Every 24 hours</option>
+                  <option value="1440" selected>Every 24 hours (Recommended · Saves Quota)</option>
                 </select>
               </div>
               <div class="field">
                 <label for="ctrl-max-probes">Max Probes Per Cycle</label>
                 <select id="ctrl-max-probes">
-                  <option value="1">1 model per cycle (Ultra conservative)</option>
+                  <option value="1" selected>1 model per cycle (Recommended · Saves Quota)</option>
                   <option value="2">2 models per cycle</option>
-                  <option value="3" selected>3 models per cycle (Recommended)</option>
+                  <option value="3">3 models per cycle</option>
                   <option value="5">5 models per cycle</option>
                   <option value="8">8 models per cycle</option>
                 </select>
@@ -2575,9 +2575,9 @@ ${sharedStyles}
             <div class="panel-head">
               <div>
                 <h2>OpenRouter Key Pool &amp; Bulk .txt Upload</h2>
-                <p class="panel-copy">Upload a <code>.txt</code> file (10+ keys at once) or paste new OpenRouter keys. Every key autosaves encrypted on the server and runs a 0-credit verification check (never spends credits or triggers chat quota exceeded).</p>
+                <p class="panel-copy">Upload a <code>.txt</code> file (10+ keys at once) or paste new OpenRouter keys. The system selects up to <strong>10 Active keys</strong> first and automatically pulls replacements from the database reserve if any hit quota — plus auto-rechecks every saved key every <strong>24 hours</strong> using 0 credits.</p>
               </div>
-              <span id="ai-keys-pool-pill" class="ai-badge ok">0 Active Keys</span>
+              <span id="ai-keys-pool-pill" class="ai-badge ok">0/10 Active Batch</span>
             </div>
 
             <label id="ai-keys-dropzone" class="key-dropzone" for="ai-keys-file-input">
@@ -7708,8 +7708,8 @@ ${sharedPwaScript}
       if ($("ctrl-free-only")) $("ctrl-free-only").checked = cfg.freeOnlyMode !== false;
       if ($("ctrl-auto-select")) $("ctrl-auto-select").checked = cfg.autoSelectEnabled !== false;
       if ($("ctrl-free-router")) $("ctrl-free-router").checked = cfg.useOpenRouterFreeRouter !== false;
-      if ($("ctrl-test-freq")) $("ctrl-test-freq").value = String(cfg.testFrequencyMinutes || 360);
-      if ($("ctrl-max-probes")) $("ctrl-max-probes").value = String(cfg.maxTestsPerCycle || 3);
+      if ($("ctrl-test-freq")) $("ctrl-test-freq").value = String(cfg.testFrequencyMinutes || 1440);
+      if ($("ctrl-max-probes")) $("ctrl-max-probes").value = String(cfg.maxTestsPerCycle || 1);
       syncAiCtrlToggleBadges();
 
       const shieldPill = $("ai-ctrl-shield-pill");
@@ -7748,9 +7748,10 @@ ${sharedPwaScript}
         $("ai-kpi-rpm").textContent = String(quota.rpmUsed || 0) + " / " + String(quota.rpmLimit || 20) + " RPM";
       }
       if ($("ai-kpi-rpm-sub")) {
-        $("ai-kpi-rpm-sub").textContent = cfg.lastCatalogSyncAt
-          ? ("Synced " + formatRelative(cfg.lastCatalogSyncAt))
-          : "Not synced yet";
+        const parts = [];
+        if (cfg.lastKeyRecheckAt) parts.push("24h Key Check " + formatRelative(cfg.lastKeyRecheckAt));
+        if (cfg.lastCatalogSyncAt) parts.push("Catalog " + formatRelative(cfg.lastCatalogSyncAt));
+        $("ai-kpi-rpm-sub").textContent = parts.length ? parts.join(" · ") : "24h Key Check Active";
       }
 
       const banner = $("ai-ctrl-quota-banner");
@@ -7816,19 +7817,26 @@ ${sharedPwaScript}
         }
       }
 
-      renderAiKeyPool(state.keyPool || [], state.keySummary || null);
+      renderAiKeyPool(state.keyPool || [], state.keySummary || null, cfg);
       renderAiRegistryTable();
       renderAiHistoryAndAudit();
     }
 
-    function renderAiKeyPool(keys, summary) {
+    function renderAiKeyPool(keys, summary, cfg) {
       const pill = $("ai-keys-pool-pill");
       if (pill) {
-        const active = summary ? Number(summary.activeKeys || 0) : (Array.isArray(keys) ? keys.filter((k) => k.status === "ACTIVE" && k.enabled).length : 0);
-        const total = summary ? Number(summary.totalKeys || 0) : (Array.isArray(keys) ? keys.length : 0);
+        const batchSize = summary ? Number(summary.activeBatchSize ?? summary.activeKeys ?? 0) : (Array.isArray(keys) ? keys.filter((k) => k.poolTier === "ACTIVE_10").length : 0);
+        const batchTarget = summary ? Number(summary.activeBatchTarget || 10) : 10;
+        const reserve = summary ? Number(summary.reserveKeys || 0) : (Array.isArray(keys) ? keys.filter((k) => k.poolTier === "DB_RESERVE").length : 0);
         const rem = summary ? Number(summary.combinedDailyRemaining || 0) : 0;
-        pill.textContent = String(active) + "/" + String(total) + " Active" + (rem > 0 ? (" · " + rem + " reqs left") : "");
-        pill.className = "ai-badge " + (active > 0 ? "ok" : total > 0 ? "warn" : "bad");
+        const total = summary ? Number(summary.totalKeys || 0) : (Array.isArray(keys) ? keys.length : 0);
+        const recheckLabel = (cfg && cfg.lastKeyRecheckAt) ? (" · 24h check " + formatRelative(cfg.lastKeyRecheckAt)) : " · Auto-recheck 24h";
+        pill.textContent =
+          String(batchSize) + "/" + String(batchTarget) + " Active Batch" +
+          (reserve > 0 ? (" · " + String(reserve) + " DB Reserve") : "") +
+          (rem > 0 ? (" · " + rem + " reqs left") : "") +
+          recheckLabel;
+        pill.className = "ai-badge " + (batchSize > 0 ? "ok" : total > 0 ? "warn" : "bad");
       }
 
       const tbody = $("ai-keys-tbody");
@@ -7869,6 +7877,17 @@ ${sharedPwaScript}
         stBadge.className = "ai-badge " + (st === "ACTIVE" ? "ok" : (st === "UNTESTED" || st === "RATE_LIMITED" || st === "QUOTA_EXHAUSTED") ? "warn" : "bad");
         stBadge.textContent = st;
         tdStatus.append(stBadge);
+
+        const tier = String(k.poolTier || "");
+        if (tier === "ACTIVE_10" || tier === "DB_RESERVE") {
+          const tierEl = document.createElement("div");
+          tierEl.style.fontSize = "11px";
+          tierEl.style.fontWeight = "600";
+          tierEl.style.marginTop = "4px";
+          tierEl.style.color = tier === "ACTIVE_10" ? "#34d399" : "var(--text-muted)";
+          tierEl.textContent = tier === "ACTIVE_10" ? "● In Active 10 Batch" : "○ Waiting in DB Reserve";
+          tdStatus.append(tierEl);
+        }
         if (!k.enabled) {
           const dis = document.createElement("div");
           dis.style.fontSize = "11.5px";

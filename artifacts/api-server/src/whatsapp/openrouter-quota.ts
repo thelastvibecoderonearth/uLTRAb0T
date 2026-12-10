@@ -3,6 +3,9 @@ import type { Pool } from 'pg';
 import { cleanEnv, decryptWorkerSecret, encryptWorkerSecret } from './neon-auth-state.js';
 import { sanitizeShortText } from './behavior-store.js';
 
+export const ACTIVE_KEY_BATCH_SIZE = 10;
+export const KEY_RECHECK_INTERVAL_HOURS_DEFAULT = 24;
+
 export interface AiControlConfig {
   freeOnlyMode: boolean;
   autoSelectEnabled: boolean;
@@ -10,6 +13,8 @@ export interface AiControlConfig {
   catalogSyncIntervalMinutes: number;
   testFrequencyMinutes: number;
   maxTestsPerCycle: number;
+  keyRecheckIntervalHours: number;
+  lastKeyRecheckAt: string | null;
   preferredModelId: string | null;
   taskPreferredModels: Record<string, string>;
   fallbackOrder: string[];
@@ -25,6 +30,13 @@ export type OpenRouterPoolKeyStatus =
   | 'DISABLED'
   | 'UNTESTED';
 
+export type OpenRouterKeyPoolTier =
+  | 'ACTIVE_10'
+  | 'DB_RESERVE'
+  | 'EXHAUSTED'
+  | 'PAUSED'
+  | 'INVALID';
+
 export interface OpenRouterPoolKeyRecord {
   id: string;
   label: string;
@@ -32,6 +44,7 @@ export interface OpenRouterPoolKeyRecord {
   enabled: boolean;
   priority: number;
   status: OpenRouterPoolKeyStatus;
+  poolTier: OpenRouterKeyPoolTier;
   isFreeTier: boolean;
   dailyUsed: number | null;
   dailyLimit: number | null;
@@ -52,6 +65,9 @@ export interface OpenRouterKeyPoolSummary {
   totalKeys: number;
   enabledKeys: number;
   activeKeys: number;
+  activeBatchSize: number;
+  activeBatchTarget: number;
+  reserveKeys: number;
   exhaustedKeys: number;
   invalidKeys: number;
   untestedKeys: number;
@@ -86,8 +102,10 @@ export const DEFAULT_AI_CONTROL_CONFIG: AiControlConfig = {
   autoSelectEnabled: true,
   useOpenRouterFreeRouter: true,
   catalogSyncIntervalMinutes: 360,
-  testFrequencyMinutes: 360,
-  maxTestsPerCycle: 3,
+  testFrequencyMinutes: 1440,
+  maxTestsPerCycle: 1,
+  keyRecheckIntervalHours: 24,
+  lastKeyRecheckAt: null,
   preferredModelId: null,
   taskPreferredModels: {},
   fallbackOrder: [
@@ -186,8 +204,10 @@ function normalizeControlConfig(raw: Record<string, unknown> | null): AiControlC
     useOpenRouterFreeRouter:
       obj.useOpenRouterFreeRouter === undefined ? true : Boolean(obj.useOpenRouterFreeRouter),
     catalogSyncIntervalMinutes: clampInt(obj.catalogSyncIntervalMinutes, 360, 15, 1440),
-    testFrequencyMinutes: clampInt(obj.testFrequencyMinutes, 360, 15, 1440),
-    maxTestsPerCycle: clampInt(obj.maxTestsPerCycle, 3, 1, 15),
+    testFrequencyMinutes: clampInt(obj.testFrequencyMinutes, 1440, 15, 1440),
+    maxTestsPerCycle: clampInt(obj.maxTestsPerCycle, 1, 1, 15),
+    keyRecheckIntervalHours: clampInt(obj.keyRecheckIntervalHours, 24, 1, 168),
+    lastKeyRecheckAt: typeof obj.lastKeyRecheckAt === 'string' ? obj.lastKeyRecheckAt : null,
     preferredModelId: prefModel,
     taskPreferredModels: taskPref,
     fallbackOrder: fallbackOrder.length > 0 ? fallbackOrder : [...DEFAULT_AI_CONTROL_CONFIG.fallbackOrder],
@@ -244,7 +264,7 @@ export function hashApiKey(apiKey: string): string {
   return crypto.createHash('sha256').update(apiKey.trim()).digest('hex');
 }
 
-function mapPoolKeyRow(row: Record<string, unknown>): OpenRouterPoolKeyRecord {
+function mapPoolKeyRow(row: Record<string, unknown>, poolTier: OpenRouterKeyPoolTier = 'DB_RESERVE'): OpenRouterPoolKeyRecord {
   const toNumOrNull = (val: unknown): number | null => {
     if (val === null || val === undefined) return null;
     const n = Number(val);
@@ -257,6 +277,7 @@ function mapPoolKeyRow(row: Record<string, unknown>): OpenRouterPoolKeyRecord {
     enabled: Boolean(row.enabled),
     priority: Number(row.priority ?? 10),
     status: (String(row.status || 'UNTESTED') as OpenRouterPoolKeyStatus),
+    poolTier,
     isFreeTier: row.is_free_tier === undefined ? true : Boolean(row.is_free_tier),
     dailyUsed: toNumOrNull(row.daily_used),
     dailyLimit: toNumOrNull(row.daily_limit),
@@ -329,11 +350,28 @@ export async function syncLegacyKeysIntoPool(pool: Pool, force = false): Promise
   }
 }
 
+function isRowCoolingDown(row: { key_hash?: unknown; cooldown_until?: unknown }, nowMs: number): boolean {
+  const kh = row.key_hash ? String(row.key_hash) : '';
+  const rtExp = kh ? (runtimeKeyExhaustedUntil.get(kh) ?? 0) : 0;
+  const dbExp = row.cooldown_until ? Date.parse(String(row.cooldown_until)) : 0;
+  return (Number.isFinite(rtExp) && rtExp > nowMs) || (Number.isFinite(dbExp) && dbExp > nowMs);
+}
+
+function isRowExhausted(row: { status?: unknown; daily_remaining?: unknown }): boolean {
+  const st = String(row.status || 'UNTESTED');
+  if (st === 'QUOTA_EXHAUSTED') return true;
+  if (row.daily_remaining !== null && row.daily_remaining !== undefined) {
+    const rem = Number(row.daily_remaining);
+    if (Number.isFinite(rem) && rem <= 0) return true;
+  }
+  return false;
+}
+
 export async function listOpenRouterPoolKeys(pool: Pool): Promise<OpenRouterPoolKeyRecord[]> {
   await syncLegacyKeysIntoPool(pool);
   const res = await pool
     .query<Record<string, unknown>>(
-      `SELECT id::text AS id, label, masked_key, enabled, priority, status, is_free_tier,
+      `SELECT id::text AS id, key_hash, label, masked_key, enabled, priority, status, is_free_tier,
               daily_used, daily_limit, daily_remaining, usage_total, usage_daily,
               limit_amount, limit_remaining, last_http_status, last_error,
               last_checked_at, last_used_at, cooldown_until, created_at
@@ -349,16 +387,40 @@ export async function listOpenRouterPoolKeys(pool: Pool): Promise<OpenRouterPool
            ELSE 5
          END ASC,
          priority ASC,
-         created_at DESC`
+         daily_remaining DESC NULLS LAST,
+         created_at ASC`
     )
     .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
-  return res.rows.map(mapPoolKeyRow);
+
+  const nowMs = Date.now();
+  let active10Count = 0;
+
+  return res.rows.map((row) => {
+    const enabled = Boolean(row.enabled);
+    const st = String(row.status || 'UNTESTED');
+    let tier: OpenRouterKeyPoolTier = 'DB_RESERVE';
+    if (!enabled || st === 'DISABLED') {
+      tier = 'PAUSED';
+    } else if (st === 'INVALID') {
+      tier = 'INVALID';
+    } else if (isRowExhausted(row) || isRowCoolingDown(row, nowMs)) {
+      tier = 'EXHAUSTED';
+    } else if (active10Count < ACTIVE_KEY_BATCH_SIZE) {
+      tier = 'ACTIVE_10';
+      active10Count += 1;
+    } else {
+      tier = 'DB_RESERVE';
+    }
+    return mapPoolKeyRow(row, tier);
+  });
 }
 
 export async function summarizeOpenRouterKeyPool(pool: Pool): Promise<OpenRouterKeyPoolSummary> {
   const keys = await listOpenRouterPoolKeys(pool);
   let enabledKeys = 0;
   let activeKeys = 0;
+  let activeBatchSize = 0;
+  let reserveKeys = 0;
   let exhaustedKeys = 0;
   let invalidKeys = 0;
   let untestedKeys = 0;
@@ -373,6 +435,9 @@ export async function summarizeOpenRouterKeyPool(pool: Pool): Promise<OpenRouter
     else if (k.status === 'INVALID') invalidKeys += 1;
     else if (k.status === 'UNTESTED') untestedKeys += 1;
 
+    if (k.poolTier === 'ACTIVE_10') activeBatchSize += 1;
+    else if (k.poolTier === 'DB_RESERVE') reserveKeys += 1;
+
     if (k.enabled && k.status !== 'INVALID' && k.status !== 'DISABLED') {
       if (typeof k.dailyUsed === 'number') combinedDailyUsed += k.dailyUsed;
       if (typeof k.dailyLimit === 'number') combinedDailyLimit += k.dailyLimit;
@@ -384,6 +449,9 @@ export async function summarizeOpenRouterKeyPool(pool: Pool): Promise<OpenRouter
     totalKeys: keys.length,
     enabledKeys,
     activeKeys,
+    activeBatchSize,
+    activeBatchTarget: ACTIVE_KEY_BATCH_SIZE,
+    reserveKeys,
     exhaustedKeys,
     invalidKeys,
     untestedKeys,
@@ -393,12 +461,26 @@ export async function summarizeOpenRouterKeyPool(pool: Pool): Promise<OpenRouter
   };
 }
 
+/**
+ * Selects up to 10 best healthy/ready keys as the Active Working Batch ("Pick 10"),
+ * rotating least-recently-used among those 10 to distribute RPM load. If any of the
+ * 10 exceed quota/rate limits, remaining healthy keys from the database reserve (#11+)
+ * automatically follow immediately so requests fail over smoothly into DB reserve.
+ */
 export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
   await syncLegacyKeysIntoPool(pool);
 
   const poolRes = await pool
-    .query<{ encrypted_api_key: string; key_hash: string; status: string; daily_remaining: number | null; cooldown_until: string | null }>(
-      `SELECT encrypted_api_key, key_hash, status, daily_remaining, cooldown_until
+    .query<{
+      encrypted_api_key: string;
+      key_hash: string;
+      status: string;
+      daily_remaining: number | null;
+      cooldown_until: string | null;
+      last_used_at: string | null;
+      priority: number;
+    }>(
+      `SELECT encrypted_api_key, key_hash, status, daily_remaining, cooldown_until, last_used_at, priority
        FROM openrouter_api_keys
        WHERE enabled = true AND status <> 'INVALID' AND status <> 'DISABLED'
        ORDER BY
@@ -408,9 +490,9 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
               WHEN status = 'QUOTA_EXHAUSTED' THEN 4
               ELSE 3 END ASC,
          CASE WHEN cooldown_until IS NULL OR cooldown_until <= NOW() THEN 0 ELSE 1 END ASC,
-         daily_remaining DESC NULLS LAST,
          priority ASC,
-         last_used_at ASC NULLS FIRST`
+         daily_remaining DESC NULLS LAST,
+         created_at ASC`
     )
     .catch(() => ({
       rows: [] as Array<{
@@ -419,11 +501,13 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
         status: string;
         daily_remaining: number | null;
         cooldown_until: string | null;
+        last_used_at: string | null;
+        priority: number;
       }>,
     }));
 
   const now = Date.now();
-  const readyKeys: string[] = [];
+  const readyRows: Array<{ key: string; lastUsedMs: number }> = [];
   const backupKeys: string[] = [];
   const seen = new Set<string>();
 
@@ -432,12 +516,11 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
       const dec = decryptWorkerSecret(row.encrypted_api_key).trim();
       if (!dec || seen.has(dec)) continue;
       seen.add(dec);
-      const rtExp = runtimeKeyExhaustedUntil.get(row.key_hash) ?? 0;
-      const cooldownMs = row.cooldown_until ? Date.parse(row.cooldown_until) : 0;
-      const isCooling = (Number.isFinite(rtExp) && rtExp > now) || (Number.isFinite(cooldownMs) && cooldownMs > now);
-      const isExhausted = row.status === 'QUOTA_EXHAUSTED' || (typeof row.daily_remaining === 'number' && row.daily_remaining <= 0);
+      const isCooling = isRowCoolingDown(row, now);
+      const isExhausted = isRowExhausted(row);
       if (!isCooling && !isExhausted) {
-        readyKeys.push(dec);
+        const lu = row.last_used_at ? Date.parse(row.last_used_at) : 0;
+        readyRows.push({ key: dec, lastUsedMs: Number.isFinite(lu) ? lu : 0 });
       } else {
         backupKeys.push(dec);
       }
@@ -446,7 +529,15 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
     }
   }
 
-  const ordered = readyKeys.length > 0 ? [...readyKeys, ...backupKeys] : backupKeys;
+  // Active working batch = first 10 healthy keys (balanced by least-recently-used),
+  // followed by remaining DB reserve keys (#11+), then cooling backups as last resort.
+  const activeBatch10 = readyRows
+    .slice(0, ACTIVE_KEY_BATCH_SIZE)
+    .sort((a, b) => a.lastUsedMs - b.lastUsedMs)
+    .map((r) => r.key);
+  const reserveKeys = readyRows.slice(ACTIVE_KEY_BATCH_SIZE).map((r) => r.key);
+
+  const ordered = readyRows.length > 0 ? [...activeBatch10, ...reserveKeys, ...backupKeys] : backupKeys;
   if (ordered.length > 0) return ordered;
 
   // Fallback to ai_providers / env if pool table empty
@@ -1081,6 +1172,9 @@ export async function testAllOpenRouterPoolKeys(pool: Pool): Promise<{
     await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, () => worker()));
   }
 
+  const nowIso = new Date().toISOString();
+  await saveAiControlConfig(pool, { lastKeyRecheckAt: nowIso }).catch(() => {});
+
   const quota = await fetchOpenRouterKeyQuota(pool, true);
   const [keys, poolSummary] = await Promise.all([
     listOpenRouterPoolKeys(pool),
@@ -1097,6 +1191,112 @@ export async function testAllOpenRouterPoolKeys(pool: Pool): Promise<{
     poolSummary,
     quota,
   };
+}
+
+let keyRecheck24hInFlight: Promise<{
+  ran: boolean;
+  checkedCount: number;
+  recoveredCount: number;
+  activeCount: number;
+  exhaustedCount: number;
+}> | null = null;
+
+/**
+ * Automatically re-checks every saved enabled OpenRouter key every 24 hours
+ * (or any newly added untested key) using OpenRouter's 0-credit GET /api/v1/key
+ * endpoint so daily free quotas automatically reset back to ACTIVE after 24h
+ * without spending credits or chat quota.
+ */
+export async function recheckAllKeysDue24h(
+  pool: Pool,
+  opts?: { force?: boolean }
+): Promise<{
+  ran: boolean;
+  checkedCount: number;
+  recoveredCount: number;
+  activeCount: number;
+  exhaustedCount: number;
+}> {
+  if (keyRecheck24hInFlight) return keyRecheck24hInFlight;
+
+  keyRecheck24hInFlight = (async () => {
+    await syncLegacyKeysIntoPool(pool, Boolean(opts?.force));
+    const cfg = await getAiControlConfig(pool);
+    const intervalMs = Math.max(1, cfg.keyRecheckIntervalHours || 24) * 3_600_000;
+    const lastRecheckMs = cfg.lastKeyRecheckAt ? Date.parse(cfg.lastKeyRecheckAt) : 0;
+    const fullCycleDue = Boolean(opts?.force) || !Number.isFinite(lastRecheckMs) || Date.now() - lastRecheckMs >= intervalMs;
+
+    const rowsRes = await pool
+      .query<{ id: string; key_hash: string; encrypted_api_key: string; status: string }>(
+        fullCycleDue
+          ? `SELECT id::text AS id, key_hash, encrypted_api_key, status
+             FROM openrouter_api_keys
+             WHERE enabled = true AND status <> 'DISABLED'
+             ORDER BY priority ASC, created_at ASC`
+          : `SELECT id::text AS id, key_hash, encrypted_api_key, status
+             FROM openrouter_api_keys
+             WHERE enabled = true AND status <> 'DISABLED'
+               AND (last_checked_at IS NULL OR last_checked_at < NOW() - ($1::text || ' hours')::interval)
+             ORDER BY last_checked_at ASC NULLS FIRST, priority ASC`,
+        fullCycleDue ? [] : [String(Math.max(1, cfg.keyRecheckIntervalHours || 24))]
+      )
+      .catch(() => ({
+        rows: [] as Array<{ id: string; key_hash: string; encrypted_api_key: string; status: string }>,
+      }));
+
+    if (rowsRes.rows.length === 0) {
+      if (fullCycleDue) {
+        await saveAiControlConfig(pool, { lastKeyRecheckAt: new Date().toISOString() }).catch(() => {});
+      }
+      return { ran: false, checkedCount: 0, recoveredCount: 0, activeCount: 0, exhaustedCount: 0 };
+    }
+
+    let checkedCount = 0;
+    let recoveredCount = 0;
+    let activeCount = 0;
+    let exhaustedCount = 0;
+    let cursor = 0;
+    const concurrency = 4;
+
+    const worker = async () => {
+      while (cursor < rowsRes.rows.length) {
+        const item = rowsRes.rows[cursor++];
+        let plainKey = '';
+        try {
+          plainKey = decryptWorkerSecret(item.encrypted_api_key).trim();
+        } catch {
+          continue;
+        }
+        if (!plainKey) continue;
+        const check = await verifyOpenRouterKeyZeroCredit(plainKey);
+        await applyZeroCreditCheckToRow(pool, item.id, item.key_hash, check);
+        checkedCount += 1;
+        if (check.status === 'ACTIVE') {
+          activeCount += 1;
+          if (item.status === 'QUOTA_EXHAUSTED' || item.status === 'RATE_LIMITED') {
+            recoveredCount += 1;
+          }
+        } else if (check.status === 'QUOTA_EXHAUSTED') {
+          exhaustedCount += 1;
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, rowsRes.rows.length) }, () => worker()));
+
+    if (fullCycleDue) {
+      await saveAiControlConfig(pool, { lastKeyRecheckAt: new Date().toISOString() }).catch(() => {});
+    }
+    await fetchOpenRouterKeyQuota(pool, true).catch(() => null);
+
+    return { ran: true, checkedCount, recoveredCount, activeCount, exhaustedCount };
+  })();
+
+  try {
+    return await keyRecheck24hInFlight;
+  } finally {
+    keyRecheck24hInFlight = null;
+  }
 }
 
 export async function updateOpenRouterPoolKey(
@@ -1342,12 +1542,12 @@ export async function fetchOpenRouterKeyQuota(
     return getCachedQuotaSnapshot();
   }
 
-  // Zero-credit check on the current top key (plus any unchecked enabled keys up to 3)
+  // Zero-credit check on stale keys (>24h old or never checked) up to 3 per snapshot refresh
   const uncheckedRes = await pool
     .query<{ id: string; key_hash: string; encrypted_api_key: string }>(
       `SELECT id::text AS id, key_hash, encrypted_api_key
        FROM openrouter_api_keys
-       WHERE enabled = true AND (last_checked_at IS NULL OR last_checked_at < NOW() - INTERVAL '10 minutes')
+       WHERE enabled = true AND (last_checked_at IS NULL OR last_checked_at < NOW() - INTERVAL '24 hours')
        ORDER BY last_checked_at ASC NULLS FIRST, priority ASC
        LIMIT 3`
     )

@@ -3655,6 +3655,9 @@ export class WhatsAppSessionManager {
         if (transcript) {
           inboundContent = `[Voice note transcript]: "${transcript}"`;
           aiPromptText = transcript;
+          // Avoid double-spending audio tokens/quota: transcript already decoded, route reply via fast free text model
+          mediaModality = 'text';
+          audioParts = undefined;
         } else {
           inboundContent = `[Voice note${seconds ? ` (${seconds}s)` : ''}]`;
           aiPromptText = audioParts?.length

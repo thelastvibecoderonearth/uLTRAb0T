@@ -2099,8 +2099,15 @@ async function learnContactInsightsAsync(
   let llmMasked: boolean | undefined;
   let llmMaskedNote: string | undefined;
 
+  // Conserve OpenRouter daily key quotas: rely on the zero-API-call heuristic + subtext engine
+  // for OpenRouter / Free-Only traffic instead of burning an extra background LLM request per message.
+  const controlCfg = await getAiControlConfig(pool).catch(() => null);
+  const skipLlmForKeyConservation =
+    params.provider?.provider_type?.toLowerCase() === 'openrouter' ||
+    Boolean(controlCfg?.freeOnlyMode);
+
   const minLlmChars = params.isFirstContact ? 4 : 12;
-  if (params.provider && params.userText.trim().length >= minLlmChars) {
+  if (!skipLlmForKeyConservation && params.provider && params.userText.trim().length >= minLlmChars) {
     try {
       let apiKey = '';
       if (params.provider.encrypted_api_key) {
@@ -3171,15 +3178,25 @@ export async function generateClientAiReply(
       }
 
       const triedKeyModelPairs = new Set<string>();
-      const preProbedVisionKeys = new Set<string>();
       const attemptedPrimaryModel = attemptSelector.pinnedModelId || attemptSelector.candidateIds[0] || null;
       let failedModelsCount = 0;
+      let openRouterPoolAttempted = false;
+      let openRouterCallsThisAttempt = 0;
+      const maxOpenRouterCallsThisAttempt = attemptModality === 'text' ? 4 : 3;
 
       for (const p of candidates) {
         if (Date.now() > attemptDeadline) break;
 
-        if (controlCfg.freeOnlyMode && p.provider_type.toLowerCase() !== 'openrouter') {
+        const isOpenRouterRow = p.provider_type.toLowerCase() === 'openrouter';
+        if (controlCfg.freeOnlyMode && !isOpenRouterRow) {
           continue;
+        }
+        // All pool + OpenRouter keys are already unified in apiKeys — avoid repeating across duplicate OpenRouter rows
+        if (isOpenRouterRow && openRouterPoolAttempted) {
+          continue;
+        }
+        if (isOpenRouterRow && openRouterCallsThisAttempt >= maxOpenRouterCallsThisAttempt) {
+          break;
         }
 
         const apiKeys = resolveApiKeyCandidatesForRow(p, ordered, poolOpenRouterKeys);
@@ -3187,11 +3204,14 @@ export async function generateClientAiReply(
           failureDetails.push(`${p.name}: missing API key`);
           continue;
         }
+        if (isOpenRouterRow) {
+          openRouterPoolAttempted = true;
+        }
 
         selectedProviderForLearning = selectedProviderForLearning || p;
 
         const primaryModel =
-          (attemptPrefId === p.id || (p.provider_type === 'openrouter' && Boolean(pinnedForAttempt?.includes('/')))) &&
+          (attemptPrefId === p.id || (isOpenRouterRow && Boolean(pinnedForAttempt?.includes('/')))) &&
           pinnedForAttempt
             ? pinnedForAttempt
             : attemptSelector.candidateIds[0] || p.default_model;
@@ -3206,38 +3226,11 @@ export async function generateClientAiReply(
 
         for (const apiKey of apiKeys) {
           if (Date.now() > attemptDeadline) break;
-
-          // Only run vision pre-probes if quota is not exhausted and we have no verified healthy vision models
-          if (
-            p.provider_type === 'openrouter' &&
-            !getCachedQuotaSnapshot().isQuotaExhausted &&
-            (attemptModality === 'image' || (attemptModality === 'video' && Boolean(attemptFallbackImgMessages))) &&
-            getRecentlyVerifiedHealthyModels(apiKey, 'image').length === 0 &&
-            attemptSelector.rankedCandidates.filter((r) => r.status === 'HEALTHY').length === 0 &&
-            !preProbedVisionKeys.has(keyFingerprint(apiKey))
-          ) {
-            preProbedVisionKeys.add(keyFingerprint(apiKey));
-            const visionProbePool = getDynamicFreeModelsForModality('image')
-              .filter((m) => !isModelCoolingDown(apiKey, m) && !isModelCoolingDown(apiKey, `image:${m}`))
-              .slice(0, 2);
-            if (visionProbePool.length > 0) {
-              const firstWinnerPromise = Promise.any(
-                visionProbePool.map(async (m) => {
-                  const pr = await probeFastTinyImageModel(chatCompletionsUrl, apiKey, m, 3_500);
-                  if (!pr.ok) throw new Error(pr.error || 'probe failed');
-                  return pr;
-                })
-              );
-              await Promise.race([
-                firstWinnerPromise.catch(() => null),
-                new Promise((r) => setTimeout(r, 2_500)),
-              ]);
-            }
-          }
+          if (isOpenRouterRow && openRouterCallsThisAttempt >= maxOpenRouterCallsThisAttempt) break;
 
           const legacyFallbackPool = buildOpenRouterModelsToTry(primaryModel, p.default_model, attemptModality, apiKey);
           const rawModels =
-            p.provider_type === 'openrouter'
+            isOpenRouterRow
               ? Array.from(
                   new Set([
                     ...(attemptSelector.candidateIds.length > 0 ? attemptSelector.candidateIds : []),
@@ -3246,42 +3239,62 @@ export async function generateClientAiReply(
                 )
               : Array.from(new Set([primaryModel, p.default_model].filter(Boolean)));
 
-          const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, attemptModality).filter((model) => {
-            if (p.provider_type !== 'openrouter') return !controlCfg.freeOnlyMode;
-            const reg = registryByModel.get(model.toLowerCase()) || null;
-            if (controlCfg.freeOnlyMode) {
-              if (!isFreeVariantSlug(model)) return false;
-              if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
+          const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, attemptModality)
+            .filter((model) => {
+              if (!isOpenRouterRow) return !controlCfg.freeOnlyMode;
+              const reg = registryByModel.get(model.toLowerCase()) || null;
+              if (controlCfg.freeOnlyMode) {
+                if (!isFreeVariantSlug(model)) return false;
+                if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
+                  return false;
+                }
+              }
+              if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') {
                 return false;
               }
-            }
-            if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') {
-              return false;
-            }
-            if (reg && (!reg.adminEnabled || reg.status === 'DISABLED_BY_ADMIN' || reg.status === 'EXPIRED_REMOVED')) {
-              return false;
-            }
-            return true;
-          });
+              if (reg && (!reg.adminEnabled || reg.status === 'DISABLED_BY_ADMIN' || reg.status === 'EXPIRED_REMOVED' || reg.status === 'UNSUPPORTED')) {
+                return false;
+              }
+              if (attemptModality === 'image' && reg && !reg.inputModalities.includes('image')) {
+                return false;
+              }
+              if (
+                attemptModality === 'video' &&
+                reg &&
+                !reg.inputModalities.includes('video') &&
+                !reg.inputModalities.includes('image')
+              ) {
+                return false;
+              }
+              if (attemptModality === 'audio' && reg && !reg.inputModalities.includes('audio')) {
+                return false;
+              }
+              return true;
+            })
+            .slice(0, isOpenRouterRow ? (apiKeys.length > 1 ? 2 : 3) : 3);
 
           let keyInvalid = false;
 
           for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
             if (Date.now() > attemptDeadline) break;
+            if (isOpenRouterRow && openRouterCallsThisAttempt >= maxOpenRouterCallsThisAttempt) break;
             const model = modelsToTry[mIdx];
 
-            if (p.provider_type === 'openrouter' && isExcludedNonChatModel(model)) {
+            if (isOpenRouterRow && isExcludedNonChatModel(model)) {
               continue;
             }
-            if (p.provider_type === 'openrouter' && (controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) {
+            if (isOpenRouterRow && (controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) {
               continue;
             }
-            if (attemptModality === 'audio' && !supportsModalityPreset(model, 'audio') && p.provider_type === 'openrouter') {
+            if (attemptModality === 'audio' && !supportsModalityPreset(model, 'audio') && isOpenRouterRow) {
               continue;
             }
             const pairKey = cooldownKey(apiKey, `${attemptModality}:${model}`);
             if (triedKeyModelPairs.has(pairKey)) continue;
             triedKeyModelPairs.add(pairKey);
+            if (isOpenRouterRow) {
+              openRouterCallsThisAttempt += 1;
+            }
 
             const remainingMs = attemptDeadline - Date.now();
             if (remainingMs < 2_000) break;
@@ -3726,109 +3739,146 @@ export async function transcribeAudioBuffer(
     }
   }
 
-  const openrouterKey = (await resolveProviderKeyByType(pool, 'openrouter')) || (await resolveOpenRouterApiKey(pool));
-  if (openrouterKey && audioBuffer.length > 0 && audioBuffer.length <= 8 * 1024 * 1024) {
-    await refreshLiveOpenRouterCatalog().catch(() => null);
+  const openrouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
+  if (openrouterKeys.length > 0 && audioBuffer.length > 0 && audioBuffer.length <= 8 * 1024 * 1024) {
+    void refreshLiveOpenRouterCatalog().catch(() => null);
     const audioFormat = normalizeAudioFormat(mimeType);
     const audioB64 = audioBuffer.toString('base64');
     const sttDecision = await selectRankedCandidatesForTask(pool, { task: 'speech_transcription' });
 
-    // 1. Try dedicated speech-transcription endpoint models (e.g. fish-audio/transcribe-2-pro:free) if verified free & enabled
-    for (const candidate of sttDecision.rankedCandidates) {
-      if (candidate.apiContract !== 'transcription') continue;
-      if (controlCfg.freeOnlyMode && !candidate.freeVerified) continue;
-      try {
-        const res = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openrouterKey}`,
-            'HTTP-Referer': 'https://ultimatebot.vercel.app',
-            'X-Title': 'Ultimate Bot',
-          },
-          body: JSON.stringify({
-            model: candidate.modelId,
-            input_audio: { data: audioB64, format: audioFormat },
-          }),
-          signal: AbortSignal.timeout(18_000),
-        });
-        recordOpenRouterCall(res.status);
-        if (res.ok) {
-          const json = (await res.json().catch(() => null)) as { text?: string } | null;
-          const text = json?.text?.trim();
-          if (text) return text;
-        }
-      } catch {
-        // try next model
-      }
-    }
-
-    // 2. Fallback to verified free audio-capable chat models
-    const audioChatCandidates = sttDecision.rankedCandidates
-      .filter((c) => c.apiContract !== 'transcription')
-      .map((c) => c.modelId);
-    const audioModels = orderModelsWithCooldownAwareness(
-      openrouterKey,
-      Array.from(new Set([...audioChatCandidates, ...buildOpenRouterModelsToTry('', '', 'audio', openrouterKey)])),
-      'audio'
+    const eligibleTranscriptionModels = sttDecision.rankedCandidates.filter(
+      (c) =>
+        c.apiContract === 'transcription' &&
+        c.adminEnabled &&
+        c.status !== 'UNSUPPORTED' &&
+        c.status !== 'EXPIRED_REMOVED' &&
+        (!controlCfg.freeOnlyMode || c.freeVerified)
     );
-    for (const model of audioModels) {
-      if ((controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey)) && !isFreeOpenRouterModel(model)) continue;
-      if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') continue;
-      const t0 = Date.now();
-      try {
-        const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openrouterKey}`,
-            'HTTP-Referer': 'https://ultimatebot.vercel.app',
-            'X-Title': 'Ultimate Bot',
-          },
-          body: JSON.stringify({
-            model,
-            max_tokens: 300,
-            messages: [
-              {
-                role: 'user',
-                content: [
+    const eligibleAudioChatModels = sttDecision.rankedCandidates.filter(
+      (c) =>
+        c.apiContract !== 'transcription' &&
+        c.adminEnabled &&
+        c.status !== 'UNSUPPORTED' &&
+        c.status !== 'EXPIRED_REMOVED' &&
+        (!controlCfg.freeOnlyMode || c.freeVerified)
+    );
+
+    // Conserve API keys: if zero verified transcription or audio-chat models exist on OpenRouter,
+    // skip burning keys with blind audio calls (0 API requests spent).
+    if (eligibleTranscriptionModels.length > 0 || eligibleAudioChatModels.length > 0) {
+      let sttCalls = 0;
+      const maxSttCalls = 2;
+
+      for (const apiKey of openrouterKeys.slice(0, 2)) {
+        if (sttCalls >= maxSttCalls) break;
+        let rotateNextKey = false;
+
+        // 1. Try at most 1 dedicated speech-transcription endpoint model
+        for (const candidate of eligibleTranscriptionModels.slice(0, 1)) {
+          if (sttCalls >= maxSttCalls || rotateNextKey) break;
+          sttCalls += 1;
+          try {
+            const res = await fetch('https://openrouter.ai/api/v1/audio/transcriptions', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+                'HTTP-Referer': 'https://ultimatebot.vercel.app',
+                'X-Title': 'Ultimate Bot',
+              },
+              body: JSON.stringify({
+                model: candidate.modelId,
+                input_audio: { data: audioB64, format: audioFormat },
+              }),
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (res.ok) {
+              recordOpenRouterCall(res.status, undefined, apiKey, pool);
+              const json = (await res.json().catch(() => null)) as { text?: string } | null;
+              const text = json?.text?.trim();
+              if (text) return text;
+            } else {
+              const errText = await res.text().catch(() => '');
+              recordOpenRouterCall(res.status, errText, apiKey, pool);
+              if (isAuthKeyError(res.status, errText) || res.status === 429) {
+                rotateNextKey = true;
+              }
+            }
+          } catch {
+            // try next
+          }
+        }
+
+        // 2. Fallback to at most 1 verified free audio-capable chat model
+        const audioModels = orderModelsWithCooldownAwareness(
+          apiKey,
+          eligibleAudioChatModels.map((c) => c.modelId),
+          'audio'
+        ).slice(0, 1);
+
+        for (const model of audioModels) {
+          if (sttCalls >= maxSttCalls || rotateNextKey) break;
+          if ((controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) continue;
+          if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') continue;
+          sttCalls += 1;
+          const t0 = Date.now();
+          try {
+            const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+                'HTTP-Referer': 'https://ultimatebot.vercel.app',
+                'X-Title': 'Ultimate Bot',
+              },
+              body: JSON.stringify({
+                model,
+                max_tokens: 300,
+                messages: [
                   {
-                    type: 'text',
-                    text: 'Transcribe this voice message accurately in its original language. Return only the spoken words without extra commentary.',
-                  },
-                  {
-                    type: 'input_audio',
-                    input_audio: { data: audioB64, format: audioFormat },
+                    role: 'user',
+                    content: [
+                      {
+                        type: 'text',
+                        text: 'Transcribe this voice message accurately in its original language. Return only the spoken words without extra commentary.',
+                      },
+                      {
+                        type: 'input_audio',
+                        input_audio: { data: audioB64, format: audioFormat },
+                      },
+                    ],
                   },
                 ],
-              },
-            ],
-          }),
-          signal: AbortSignal.timeout(18_000),
-        });
-        recordOpenRouterCall(res.status);
-        if (!res.ok) {
-          const errText = await res.text().catch(() => '');
-          recordOpenRouterCall(res.status, errText);
-          if (isCreditOrQuotaError(res.status, errText)) {
-            if (!isFreeOpenRouterModel(model)) markKeyFreeTierOnly(openrouterKey, 'audio_credit_limit');
-            markModelCooldown(openrouterKey, model, 20 * 60_000, 'credit_limit');
-          } else if (res.status === 429) {
-            markModelCooldown(openrouterKey, model, 60_000, 'rate_limit');
-          } else if (res.status === 404) {
-            markModelCooldown(openrouterKey, model, 60 * 60_000, 'model_not_found');
+              }),
+              signal: AbortSignal.timeout(15_000),
+            });
+            if (!res.ok) {
+              const errText = await res.text().catch(() => '');
+              recordOpenRouterCall(res.status, errText, apiKey, pool);
+              if (isCreditOrQuotaError(res.status, errText)) {
+                if (!isFreeOpenRouterModel(model)) markKeyFreeTierOnly(apiKey, 'audio_credit_limit');
+                markModelCooldown(apiKey, model, 20 * 60_000, 'credit_limit');
+                rotateNextKey = true;
+              } else if (res.status === 429) {
+                markModelCooldown(apiKey, model, 60_000, 'rate_limit');
+                rotateNextKey = true;
+              } else if (res.status === 404) {
+                markModelCooldown(apiKey, model, 60 * 60_000, 'model_not_found');
+              }
+              if (isAuthKeyError(res.status, errText)) rotateNextKey = true;
+              continue;
+            }
+            recordOpenRouterCall(res.status, undefined, apiKey, pool);
+            const json = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
+            const text = extractChoiceText(json.choices?.[0]);
+            if (text) {
+              markModelHealthy(apiKey, 'audio', model, Date.now() - t0);
+              return text;
+            }
+          } catch {
+            // try next key/model
           }
-          if (isAuthKeyError(res.status, errText)) break;
-          continue;
         }
-        const json = (await res.json()) as { choices?: Array<{ message?: { content?: unknown } }> };
-        const text = extractChoiceText(json.choices?.[0]);
-        if (text) {
-          markModelHealthy(openrouterKey, 'audio', model, Date.now() - t0);
-          return text;
-        }
-      } catch {
-        // try next OpenRouter audio model
       }
     }
   }
@@ -3876,36 +3926,56 @@ export async function synthesizeSpeechBuffer(pool: Pool, text: string): Promise<
   if (!text.trim()) return null;
   const controlCfg = await getAiControlConfig(pool);
 
-  const openrouterKey = (await resolveProviderKeyByType(pool, 'openrouter')) || (await resolveOpenRouterApiKey(pool));
-  if (openrouterKey) {
-    const ttsDecision = await selectRankedCandidatesForTask(pool, { task: 'text_to_speech' });
-    for (const candidate of ttsDecision.rankedCandidates) {
-      if (controlCfg.freeOnlyMode && !candidate.freeVerified) continue;
-      try {
-        const res = await fetch('https://openrouter.ai/api/v1/audio/speech', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openrouterKey}`,
-            'HTTP-Referer': 'https://ultimatebot.vercel.app',
-            'X-Title': 'Ultimate Bot',
-          },
-          body: JSON.stringify({
-            model: candidate.modelId,
-            input: text.slice(0, 1200),
-            voice: 'alloy',
-            response_format: 'mp3',
-          }),
-          signal: AbortSignal.timeout(18_000),
-        });
-        recordOpenRouterCall(res.status);
-        if (!res.ok) continue;
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (isValidAudioBuffer(buf).valid) {
-          return buf;
+  const ttsDecision = await selectRankedCandidatesForTask(pool, { task: 'text_to_speech' });
+  const eligibleTts = ttsDecision.rankedCandidates
+    .filter(
+      (c) =>
+        c.adminEnabled &&
+        c.status !== 'UNSUPPORTED' &&
+        c.status !== 'EXPIRED_REMOVED' &&
+        (!controlCfg.freeOnlyMode || c.freeVerified)
+    )
+    .slice(0, 2);
+
+  if (eligibleTts.length > 0) {
+    const openrouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
+    let ttsCalls = 0;
+    for (const apiKey of openrouterKeys.slice(0, 2)) {
+      if (ttsCalls >= 2) break;
+      for (const candidate of eligibleTts) {
+        if (ttsCalls >= 2) break;
+        ttsCalls += 1;
+        try {
+          const res = await fetch('https://openrouter.ai/api/v1/audio/speech', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+              'HTTP-Referer': 'https://ultimatebot.vercel.app',
+              'X-Title': 'Ultimate Bot',
+            },
+            body: JSON.stringify({
+              model: candidate.modelId,
+              input: text.slice(0, 1200),
+              voice: 'alloy',
+              response_format: 'mp3',
+            }),
+            signal: AbortSignal.timeout(15_000),
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            recordOpenRouterCall(res.status, errText, apiKey, pool);
+            if (isAuthKeyError(res.status, errText) || res.status === 429) break;
+            continue;
+          }
+          recordOpenRouterCall(res.status, undefined, apiKey, pool);
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (isValidAudioBuffer(buf).valid) {
+            return buf;
+          }
+        } catch {
+          // try next
         }
-      } catch {
-        // try next free TTS model
       }
     }
   }
@@ -4103,35 +4173,30 @@ export async function generateOrEditImageBuffer(
   }
 
   // 3. OpenRouter image generation (strictly verified free-only models when freeOnlyMode is true)
-  const openrouterKey = (await resolveProviderKeyByType(pool, 'openrouter')) || (await resolveOpenRouterApiKey(pool));
-  if (openrouterKey) {
-    const catalog = await refreshLiveOpenRouterCatalog().catch(() => null);
-    const registryImageGen = await listRegistryModels(pool, {
-      onlyFreeVerified: controlCfg.freeOnlyMode,
-      excludeRemoved: true,
-      contract: 'image_gen',
-    }).catch(() => []);
-    const freeImgOut = Array.from(
-      new Set([
-        ...registryImageGen.filter((r) => r.adminEnabled && r.freeVerified).map((r) => r.modelId),
-        ...(catalog?.imageOutputFreeIds ?? []).filter((id) => isFreeVariantSlug(id)),
-      ])
-    );
+  const catalog = liveCatalogCache;
+  void refreshLiveOpenRouterCatalog().catch(() => null);
+  const registryImageGen = await listRegistryModels(pool, {
+    onlyFreeVerified: controlCfg.freeOnlyMode,
+    excludeRemoved: true,
+    contract: 'image_gen',
+  }).catch(() => []);
+  const freeImgOut = Array.from(
+    new Set([
+      ...registryImageGen.filter((r) => r.adminEnabled && r.freeVerified && r.status !== 'UNSUPPORTED').map((r) => r.modelId),
+      ...(catalog?.imageOutputFreeIds ?? []).filter((id) => isFreeVariantSlug(id)),
+    ])
+  );
 
-    const keyFreeOnly = controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey);
-    const candidateImgModels = keyFreeOnly
-      ? freeImgOut
-      : Array.from(
-          new Set([
-            ...freeImgOut,
-            'google/gemini-2.5-flash-image',
-            'google/gemini-2.5-flash-image-preview',
-            'black-forest-labs/flux.2-klein-4b',
-            'openai/gpt-5-image-mini',
-            ...(catalog?.imageOutputPaidIds ?? []).slice(0, 3),
-          ])
-        );
+  // Short-circuit with 0 OpenRouter calls when Free-Only mode has 0 verified free image-gen models
+  if (controlCfg.freeOnlyMode && freeImgOut.length === 0) {
+    return {
+      ok: false,
+      error: 'No free AI image generation models are currently verified on OpenRouter while Free-Only mode is active.',
+    };
+  }
 
+  const openrouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
+  if (openrouterKeys.length > 0) {
     const content: string | Array<Record<string, unknown>> =
       params.sourceImageBuffer && params.sourceImageBuffer.length > 0
         ? [
@@ -4143,67 +4208,88 @@ export async function generateOrEditImageBuffer(
           ]
         : cleanPrompt;
 
-    const orImageModels = orderModelsWithCooldownAwareness(openrouterKey, candidateImgModels, 'image');
+    let imgCalls = 0;
+    for (const openrouterKey of openrouterKeys.slice(0, 2)) {
+      if (imgCalls >= 2) break;
+      const keyFreeOnly = controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey);
+      const candidateImgModels = keyFreeOnly
+        ? freeImgOut
+        : Array.from(
+            new Set([
+              ...freeImgOut,
+              'google/gemini-2.5-flash-image',
+              'google/gemini-2.5-flash-image-preview',
+              'black-forest-labs/flux.2-klein-4b',
+              'openai/gpt-5-image-mini',
+              ...(catalog?.imageOutputPaidIds ?? []).slice(0, 2),
+            ])
+          );
+      const orImageModels = orderModelsWithCooldownAwareness(openrouterKey, candidateImgModels, 'image').slice(0, 2);
 
-    for (const imgModel of orImageModels) {
-      if ((controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey)) && !isFreeOpenRouterModel(imgModel)) continue;
-      try {
-        const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${openrouterKey}`,
-            'HTTP-Referer': 'https://ultimatebot.vercel.app',
-            'X-Title': 'Ultimate Bot',
-          },
-          body: JSON.stringify({
-            model: imgModel,
-            modalities: ['image', 'text'],
-            messages: [{ role: 'user', content }],
-          }),
-          signal: AbortSignal.timeout(35_000),
-        });
-        recordOpenRouterCall(res.status);
-        if (!res.ok) {
-          const errText = await res.text().catch(() => '');
-          recordOpenRouterCall(res.status, errText);
-          if (isCreditOrQuotaError(res.status, errText)) {
-            if (!isFreeOpenRouterModel(imgModel)) markKeyFreeTierOnly(openrouterKey, 'image_gen_credit_limit');
-            markModelCooldown(openrouterKey, imgModel, 20 * 60_000, 'credit_limit');
-          } else if (res.status === 429) {
-            markModelCooldown(openrouterKey, imgModel, 60_000, 'rate_limit');
-          } else if (res.status === 404) {
-            markModelCooldown(openrouterKey, imgModel, 60 * 60_000, 'model_not_found');
+      for (const imgModel of orImageModels) {
+        if (imgCalls >= 2) break;
+        if ((controlCfg.freeOnlyMode || isKeyFreeTierOnly(openrouterKey)) && !isFreeOpenRouterModel(imgModel)) continue;
+        imgCalls += 1;
+        try {
+          const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${openrouterKey}`,
+              'HTTP-Referer': 'https://ultimatebot.vercel.app',
+              'X-Title': 'Ultimate Bot',
+            },
+            body: JSON.stringify({
+              model: imgModel,
+              modalities: ['image', 'text'],
+              messages: [{ role: 'user', content }],
+            }),
+            signal: AbortSignal.timeout(35_000),
+          });
+          if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            recordOpenRouterCall(res.status, errText, openrouterKey, pool);
+            if (isCreditOrQuotaError(res.status, errText)) {
+              if (!isFreeOpenRouterModel(imgModel)) markKeyFreeTierOnly(openrouterKey, 'image_gen_credit_limit');
+              markModelCooldown(openrouterKey, imgModel, 20 * 60_000, 'credit_limit');
+              break;
+            } else if (res.status === 429) {
+              markModelCooldown(openrouterKey, imgModel, 60_000, 'rate_limit');
+              break;
+            } else if (res.status === 404) {
+              markModelCooldown(openrouterKey, imgModel, 60 * 60_000, 'model_not_found');
+            }
+            if (isAuthKeyError(res.status, errText)) break;
+            continue;
           }
-          if (isAuthKeyError(res.status, errText)) break;
-          continue;
-        }
-        const json = (await res.json()) as {
-          choices?: Array<{
-            message?: {
-              content?: string | Array<{ type?: string; text?: string; image_url?: { url?: string } }>;
-              images?: Array<{ image_url?: { url?: string }; url?: string }>;
-            };
-          }>;
-        };
-        const msg = json.choices?.[0]?.message;
-        const partUrl = Array.isArray(msg?.content)
-          ? msg.content.find((c) => c.image_url?.url)?.image_url?.url
-          : undefined;
-        const dataUrl = msg?.images?.[0]?.image_url?.url || msg?.images?.[0]?.url || partUrl;
-        const match = dataUrl?.match(/^data:([^;]+);base64,(.+)$/i);
-        if (match) {
-          const captionText = typeof msg?.content === 'string' ? msg.content.trim() : undefined;
-          return {
-            ok: true,
-            buffer: Buffer.from(match[2], 'base64'),
-            mimeType: match[1] || 'image/png',
-            caption: captionText || undefined,
-            provider: `OpenRouter (${imgModel})`,
+          recordOpenRouterCall(res.status, undefined, openrouterKey, pool);
+          const json = (await res.json()) as {
+            choices?: Array<{
+              message?: {
+                content?: string | Array<{ type?: string; text?: string; image_url?: { url?: string } }>;
+                images?: Array<{ image_url?: { url?: string }; url?: string }>;
+              };
+            }>;
           };
+          const msg = json.choices?.[0]?.message;
+          const partUrl = Array.isArray(msg?.content)
+            ? msg.content.find((c) => c.image_url?.url)?.image_url?.url
+            : undefined;
+          const dataUrl = msg?.images?.[0]?.image_url?.url || msg?.images?.[0]?.url || partUrl;
+          const match = dataUrl?.match(/^data:([^;]+);base64,(.+)$/i);
+          if (match) {
+            const captionText = typeof msg?.content === 'string' ? msg.content.trim() : undefined;
+            return {
+              ok: true,
+              buffer: Buffer.from(match[2], 'base64'),
+              mimeType: match[1] || 'image/png',
+              caption: captionText || undefined,
+              provider: `OpenRouter (${imgModel})`,
+            };
+          }
+        } catch {
+          // try next OpenRouter image model
         }
-      } catch {
-        // try next OpenRouter image model
       }
     }
   }
@@ -4529,10 +4615,15 @@ export async function runBotDryRunTest(
 
   const dryPoolOpenRouterKeys = await resolveOpenRouterApiKeys(pool).catch(() => [] as string[]);
   const triedKeyModelPairs = new Set<string>();
+  let dryOrPoolAttempted = false;
+  let dryOrCalls = 0;
 
   for (const p of allowedProviders) {
+    const isOrRow = p.provider_type.toLowerCase() === 'openrouter';
+    if (isOrRow && (dryOrPoolAttempted || dryOrCalls >= 4)) continue;
+
     const primaryModel =
-      (preferredProviderId === p.id || (p.provider_type === 'openrouter' && Boolean(cfg.model_id?.includes('/')))) &&
+      (preferredProviderId === p.id || (isOrRow && Boolean(cfg.model_id?.includes('/')))) &&
       cfg.model_id &&
       cfg.model_id !== 'auto'
         ? cfg.model_id
@@ -4543,6 +4634,7 @@ export async function runBotDryRunTest(
       attempts.push({ name: p.name, model: primaryModel, ok: false, latencyMs: 0, error: 'Missing API key' });
       continue;
     }
+    if (isOrRow) dryOrPoolAttempted = true;
 
     let succeededReply: {
       reply: string;
@@ -4550,31 +4642,36 @@ export async function runBotDryRunTest(
     } | null = null;
 
     for (const apiKey of apiKeys) {
+      if (isOrRow && dryOrCalls >= 4) break;
       const legacyModels = buildOpenRouterModelsToTry(primaryModel, p.default_model, 'text', apiKey);
       const rawModels =
-        p.provider_type === 'openrouter'
+        isOrRow
           ? Array.from(new Set([...drySelector.candidateIds, ...legacyModels]))
           : Array.from(new Set([primaryModel, p.default_model].filter(Boolean)));
-      const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, 'text').filter((model) => {
-        if (p.provider_type !== 'openrouter') return !controlCfg.freeOnlyMode;
-        const reg = regMap.get(model.toLowerCase()) || null;
-        if (controlCfg.freeOnlyMode) {
-          if (!isFreeVariantSlug(model)) return false;
-          if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
-            return false;
+      const modelsToTry = orderModelsWithCooldownAwareness(apiKey, rawModels, 'text')
+        .filter((model) => {
+          if (!isOrRow) return !controlCfg.freeOnlyMode;
+          const reg = regMap.get(model.toLowerCase()) || null;
+          if (controlCfg.freeOnlyMode) {
+            if (!isFreeVariantSlug(model)) return false;
+            if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
+              return false;
+            }
           }
-        }
-        if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') return false;
-        return true;
-      });
+          if (!controlCfg.useOpenRouterFreeRouter && model.toLowerCase() === 'openrouter/free') return false;
+          return true;
+        })
+        .slice(0, isOrRow ? 2 : 3);
       for (let mIdx = 0; mIdx < modelsToTry.length; mIdx += 1) {
+        if (isOrRow && dryOrCalls >= 4) break;
         const model = modelsToTry[mIdx];
-        if (p.provider_type === 'openrouter' && (controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) {
+        if (isOrRow && (controlCfg.freeOnlyMode || isKeyFreeTierOnly(apiKey)) && !isFreeOpenRouterModel(model)) {
           continue;
         }
         const pairKey = cooldownKey(apiKey, model);
         if (triedKeyModelPairs.has(pairKey)) continue;
         triedKeyModelPairs.add(pairKey);
+        if (isOrRow) dryOrCalls += 1;
 
         const t0 = Date.now();
         try {

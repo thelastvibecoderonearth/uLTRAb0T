@@ -6,6 +6,7 @@ import {
   fetchOpenRouterKeyQuota,
   getAiControlConfig,
   isRpmHeadroomTight,
+  recheckAllKeysDue24h,
   recordOpenRouterCall,
   resolveOpenRouterApiKeys,
   saveAiControlConfig,
@@ -364,7 +365,12 @@ export async function runSingleModelTest(
   let result: ModelProbeResult;
 
   try {
-    const keysToTry = apiKeys.slice(0, 3);
+    const isBackgroundTrigger =
+      triggeredBy === 'scheduler' ||
+      triggeredBy === 'scheduled' ||
+      triggeredBy === 'startup_scheduler' ||
+      triggeredBy === 'self_heal';
+    const keysToTry = apiKeys.slice(0, isBackgroundTrigger ? 1 : 2);
     let activeKeyUsed = keysToTry[0];
     let res = await fetch(endpointUsed, {
       method: 'POST',
@@ -668,6 +674,18 @@ export async function runDueHealthChecks(
       };
     }
 
+    const isBackground = triggeredBy !== 'manual' && triggeredBy !== 'manual_admin';
+    if (isBackground && quota.dailyRemaining !== null && quota.dailyRemaining <= 10) {
+      return {
+        ok: true,
+        ranCount: 0,
+        passedCount: 0,
+        failedCount: 0,
+        skippedReason: `Conserving remaining daily quota (${quota.dailyRemaining} left) for live WhatsApp replies.`,
+        results: [],
+      };
+    }
+
     const candidates = await listRegistryModels(pool, {
       onlyFreeVerified: cfg.freeOnlyMode,
       excludeRemoved: true,
@@ -778,14 +796,31 @@ async function runSchedulerTick(pool: Pool, initialBoot = false): Promise<void> 
       }
     }
 
-    await fetchOpenRouterKeyQuota(pool, initialBoot);
+    // Run 0-credit 24-hour key pool recheck (recovers keys whose daily quota has reset, spends 0 credits)
+    const keyRecheck = await recheckAllKeysDue24h(pool).catch(() => null);
+    if (keyRecheck?.ran && keyRecheck.checkedCount > 0) {
+      recordWorkerActivity({
+        category: 'system',
+        summary: `24h key recheck checked ${keyRecheck.checkedCount} key(s) using 0 credits (${keyRecheck.activeCount} active)`,
+        detail: keyRecheck.recoveredCount > 0 ? `Recovered ${keyRecheck.recoveredCount} reset key(s)` : `Active pool refreshed`,
+        ok: true,
+      });
+    }
 
+    await fetchOpenRouterKeyQuota(pool, false);
+
+    // Conserve daily chat quota: only run a background probe if scheduled AND (on initial boot only when 0 healthy chat models exist)
     const lastTestMs = cfg.lastTestCycleAt ? Date.parse(cfg.lastTestCycleAt) : 0;
-    const testDue =
-      cfg.autoSelectEnabled &&
-      (!Number.isFinite(lastTestMs) || now - lastTestMs >= cfg.testFrequencyMinutes * 60_000);
+    const intervalElapsed = !Number.isFinite(lastTestMs) || now - lastTestMs >= cfg.testFrequencyMinutes * 60_000;
+    let shouldRunProbe = cfg.autoSelectEnabled && intervalElapsed;
+    if (shouldRunProbe && initialBoot) {
+      const healthyChat = await listRegistryModels(pool, { onlyFreeVerified: cfg.freeOnlyMode, status: 'HEALTHY', contract: 'chat' }).catch(() => []);
+      if (healthyChat.length > 0) {
+        shouldRunProbe = false;
+      }
+    }
 
-    if (testDue) {
+    if (shouldRunProbe) {
       await runDueHealthChecks(pool, initialBoot ? 'startup_scheduler' : 'scheduled');
     }
   } catch (err) {
