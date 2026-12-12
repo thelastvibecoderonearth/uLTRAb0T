@@ -487,6 +487,70 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
         ON openrouter_api_keys (enabled, status, priority, daily_remaining)
       `);
 
+      // Extend ai_usage idempotently for real per-feature, per-model, per-user cost & token analytics
+      await pool.query(`ALTER TABLE ai_usage ALTER COLUMN user_id DROP NOT NULL`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS feature TEXT NOT NULL DEFAULT 'chat'`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS estimated_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS is_free BOOLEAN NOT NULL DEFAULT true`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS key_hash TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS key_label TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'ok'`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS latency_ms INTEGER NOT NULL DEFAULT 0`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS error_reason TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE ai_usage ADD COLUMN IF NOT EXISTS cached BOOLEAN NOT NULL DEFAULT false`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage (created_at DESC)`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_usage_user_created ON ai_usage (user_id, created_at DESC)`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_usage_feature_created ON ai_usage (feature, created_at DESC)`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_usage_model_created ON ai_usage (model_id, created_at DESC)`).catch(() => {});
+
+      // Knowledge docs & chunks deduplication + hash-based change detection + optional vector cache
+      await pool.query(`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS content_hash TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_knowledge_docs ADD COLUMN IF NOT EXISTS last_indexed_at TIMESTAMPTZ`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_knowledge_chunks ADD COLUMN IF NOT EXISTS content_hash TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_knowledge_chunks ADD COLUMN IF NOT EXISTS embedding_json JSONB`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_bot_knowledge_chunks_doc ON bot_knowledge_chunks (doc_id, chunk_index ASC)`).catch(() => {});
+
+      // Safe TTL response cache (translations, static FAQ doc lookups, idempotent summaries)
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_response_cache (
+          cache_key TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          user_id TEXT,
+          model_id TEXT,
+          prompt_hash TEXT NOT NULL,
+          context_hash TEXT,
+          response_text TEXT NOT NULL,
+          tokens_saved INTEGER NOT NULL DEFAULT 0,
+          hit_count INTEGER NOT NULL DEFAULT 0,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_response_cache_expires
+        ON ai_response_cache (expires_at ASC)
+      `);
+
+      // Budget & credit-protection spending alerts
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS ai_budget_alerts (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          alert_type TEXT NOT NULL,
+          severity TEXT NOT NULL DEFAULT 'warning',
+          feature TEXT,
+          user_id TEXT,
+          model_id TEXT,
+          message TEXT NOT NULL,
+          details JSONB NOT NULL DEFAULT '{}'::jsonb,
+          acknowledged BOOLEAN NOT NULL DEFAULT false,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_ai_budget_alerts_created
+        ON ai_budget_alerts (created_at DESC)
+      `);
+
       schemaEnsured = true;
     } catch (err) {
       logger.error({ err }, 'Failed ensuring platform schema tables in Neon');

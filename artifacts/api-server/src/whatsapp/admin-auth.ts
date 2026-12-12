@@ -483,28 +483,38 @@ export function isAdminMutationRequest(req: IncomingMessage): boolean {
   if (secFetchSite === 'same-origin') return true;
 
   const origin = firstHeader(req.headers.origin);
+  const referer = firstHeader(req.headers.referer);
   const forwardedHost = firstHeader(req.headers['x-forwarded-host']);
   const directHost = firstHeader(req.headers.host);
   const requestHost = forwardedHost || directHost;
-  if (!origin || !requestHost) return false;
+  if (!requestHost) return false;
 
-  try {
-    const parsedOrigin = new URL(origin);
-    const originHostLower = parsedOrigin.host.toLowerCase();
-    const hostCandidates = [forwardedHost, directHost].filter(Boolean).map((h) => h.toLowerCase());
-    if (hostCandidates.some((h) => h === originHostLower || h.split(':')[0] === parsedOrigin.hostname.toLowerCase())) {
-      return true;
+  const isSameHostUrl = (candidate: string): boolean => {
+    try {
+      const parsed = new URL(candidate);
+      const hostLower = parsed.host.toLowerCase();
+      const hostCandidates = [forwardedHost, directHost].filter(Boolean).map((h) => h.toLowerCase());
+      if (hostCandidates.some((h) => h === hostLower || h.split(':')[0] === parsed.hostname.toLowerCase())) {
+        return true;
+      }
+      const directHostName = directHost.toLowerCase().split(':')[0];
+      if (
+        (directHostName === '127.0.0.1' || directHostName === 'localhost' || directHostName === '::1') &&
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:')
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
-    // Reverse proxies (Nginx / Cloud Run / Vercel) often rewrite Host to loopback 127.0.0.1 / localhost without forwarding X-Forwarded-Host
-    const directHostName = directHost.toLowerCase().split(':')[0];
-    if (
-      (directHostName === '127.0.0.1' || directHostName === 'localhost' || directHostName === '::1') &&
-      (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:')
-    ) {
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
+  };
+
+  if (origin && origin.toLowerCase() !== 'null') {
+    return isSameHostUrl(origin);
   }
+  if (referer) {
+    return isSameHostUrl(referer);
+  }
+  return secFetchSite === 'none';
 }

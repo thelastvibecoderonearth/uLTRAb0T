@@ -172,12 +172,16 @@ async function writeHeartbeat(publicUrl: string | null): Promise<void> {
       workerLeaseHeld = false;
       logger.warn(
         { instanceId, currentOwner: leaseRes.currentOwner },
-        'Another worker instance took leader lease; pausing local WhatsApp sockets gracefully'
+        'Another worker instance took leader lease; pausing local WhatsApp sockets reversibly'
       );
-      void manager.shutdownAll();
+      void manager.pauseForLeaseYield();
       return;
     }
+    const reacquiredLease = !workerLeaseHeld && leaseRes.acquired;
     workerLeaseHeld = leaseRes.acquired;
+    if (reacquiredLease) {
+      void manager.resumeAfterLeaseAcquired();
+    }
   }
 
   const keepAlive = manager.getKeepAliveStatus();
@@ -1575,7 +1579,7 @@ const server = http.createServer(async (req, res) => {
       method,
       phoneNumber: resolvedPhone ?? undefined,
       freshAuth: isConnect ? Boolean(body.freshAuth ?? true) : false,
-      waitForCodeMs: isConnect ? 12_000 : 0,
+      waitForCodeMs: isConnect ? 15_000 : 0,
     });
     sendJson(res, 200, { ok: true, ...result });
     recordWorkerActivity({

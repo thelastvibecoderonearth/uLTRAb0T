@@ -27,6 +27,15 @@ export const AI_TASK_LABELS: Record<AiTaskType, { title: string; subtitle: strin
 
 const CHAT_CONTRACTS = new Set<ApiContractType>(['chat', 'vision_chat', 'video_chat', 'audio_chat', 'router']);
 
+export type PromptComplexity =
+  | 'simple_greeting'
+  | 'standard_chat'
+  | 'complex_reasoning'
+  | 'coding_technical'
+  | 'summarization'
+  | 'translation'
+  | 'document_qa';
+
 export function detectAiTaskType(params: {
   text?: string;
   mediaModality?: 'text' | 'image' | 'audio' | 'video';
@@ -62,9 +71,22 @@ export function detectAiTaskType(params: {
   return 'general_chat';
 }
 
-function taskSuitabilityBonus(model: OpenRouterRegistryRecord, task: AiTaskType): number {
+function taskSuitabilityBonus(model: OpenRouterRegistryRecord, task: AiTaskType, complexity?: PromptComplexity): number {
   const id = model.modelId.toLowerCase();
   let bonus = 0;
+
+  if (complexity === 'simple_greeting' || complexity === 'translation' || complexity === 'summarization') {
+    // Prefer lightweight, ultra-fast low-overhead models for simple greetings, translations, and compact summaries
+    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 38;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 32;
+    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 24;
+    else if (/(?:lite|mini|nano|flash|lightning|1\.7b|3b|4b|8b)/i.test(id)) bonus += 16;
+    else if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus -= 12;
+  } else if (complexity === 'complex_reasoning') {
+    if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus += 40;
+    else if (id === 'recursive/flint-v1.1:free' || id === '~recursive/flint-latest:free') bonus += 30;
+    else if (id === 'google/gemma-4-31b-it:free') bonus += 24;
+  }
 
   if (task === 'general_chat') {
     if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 25;
@@ -141,7 +163,8 @@ export function isModelEligibleForTask(
   ) {
     return false;
   }
-  if (cfg.freeOnlyMode && (!model.freeVerified || !isFreeVariantSlug(model.modelId))) {
+  const enforceFree = cfg.freeOnlyMode || !cfg.allowPaidFallback;
+  if (enforceFree && (!model.freeVerified || !isFreeVariantSlug(model.modelId))) {
     return false;
   }
   if (!cfg.useOpenRouterFreeRouter && model.modelId.toLowerCase() === 'openrouter/free') {
@@ -192,8 +215,12 @@ export function isModelEligibleForTask(
 
 export interface SelectorDecision {
   task: AiTaskType;
+  complexity?: PromptComplexity;
   selectionMode: AiSelectionMode;
   freeOnlyMode: boolean;
+  allowPaidFallback: boolean;
+  textOnlyMode: boolean;
+  singleModelLock: boolean;
   autoSelectEnabled: boolean;
   pinnedModelId: string | null;
   rankedCandidates: OpenRouterRegistryRecord[];
@@ -201,10 +228,20 @@ export interface SelectorDecision {
   excludedReasons: Record<string, string>;
 }
 
+const NON_TEXT_MEDIA_TASKS = new Set<AiTaskType>([
+  'image_understanding',
+  'video_understanding',
+  'audio_understanding',
+  'speech_transcription',
+  'text_to_speech',
+]);
+
 export async function selectRankedCandidatesForTask(
   pool: Pool,
   params: {
     task: AiTaskType;
+    complexity?: PromptComplexity;
+    estimatedInputTokens?: number;
     userId?: string;
     requireChatEndpoint?: boolean;
   }
@@ -215,10 +252,33 @@ export async function selectRankedCandidatesForTask(
     listRegistryModels(pool, { excludeRemoved: false }),
   ]);
 
-  const selectionMode: AiSelectionMode = userSettings?.aiSelectionMode || 'auto';
+  const selectionMode: AiSelectionMode =
+    controlCfg.singleModelLock && controlCfg.preferredModelId
+      ? 'specific'
+      : userSettings?.aiSelectionMode || 'auto';
+
+  if (controlCfg.textOnlyMode && NON_TEXT_MEDIA_TASKS.has(params.task)) {
+    return {
+      task: params.task,
+      complexity: params.complexity,
+      selectionMode,
+      freeOnlyMode: controlCfg.freeOnlyMode,
+      allowPaidFallback: controlCfg.allowPaidFallback,
+      textOnlyMode: true,
+      singleModelLock: controlCfg.singleModelLock,
+      autoSelectEnabled: controlCfg.autoSelectEnabled,
+      pinnedModelId: null,
+      rankedCandidates: [],
+      candidateIds: [],
+      excludedReasons: { '*': 'TEXT_ONLY_MODE' },
+    };
+  }
+
   let pinnedModelId: string | null = null;
 
-  if (selectionMode === 'specific' && userSettings?.aiModel) {
+  if (controlCfg.singleModelLock && controlCfg.preferredModelId) {
+    pinnedModelId = controlCfg.preferredModelId;
+  } else if (selectionMode === 'specific' && userSettings?.aiModel) {
     pinnedModelId = userSettings.aiModel;
   } else if (selectionMode === 'task_specific') {
     const byTask = userSettings?.aiTaskModels?.[params.task];
@@ -230,7 +290,7 @@ export async function selectRankedCandidatesForTask(
           : params.task === 'video_understanding'
             ? userSettings?.aiVideoModel
             : userSettings?.aiModel;
-    pinnedModelId = byTask || byModality || null;
+    pinnedModelId = byTask || byModality || controlCfg.preferredModelId || null;
   } else if (selectionMode === 'preferred_with_fallback') {
     pinnedModelId =
       userSettings?.aiTaskModels?.[params.task] ||
@@ -247,10 +307,12 @@ export async function selectRankedCandidatesForTask(
   const excludedReasons: Record<string, string> = {};
   const fallbackRankMap = new Map<string, number>();
   controlCfg.fallbackOrder.forEach((id, idx) => fallbackRankMap.set(id.toLowerCase(), idx + 1));
+  const enforceFree = controlCfg.freeOnlyMode || !controlCfg.allowPaidFallback;
+  const minContextNeeded = (params.estimatedInputTokens ?? 0) + 512;
 
   const eligible = registryRows.filter((m) => {
     if (!isModelEligibleForTask(m, params.task, controlCfg)) {
-      if (controlCfg.freeOnlyMode && !m.freeVerified) {
+      if (enforceFree && !m.freeVerified) {
         excludedReasons[m.modelId] = m.status === 'NO_LONGER_FREE' ? 'NO_LONGER_FREE' : 'NOT_VERIFIED_FREE';
       } else if (!m.adminEnabled || m.status === 'DISABLED_BY_ADMIN') {
         excludedReasons[m.modelId] = 'DISABLED_BY_ADMIN';
@@ -265,6 +327,10 @@ export async function selectRankedCandidatesForTask(
       return false;
     }
     if (m.modelId.startsWith('~') && m.modelId !== pinnedModelId) {
+      return false;
+    }
+    if (minContextNeeded > 512 && m.contextLength > 0 && m.contextLength < minContextNeeded) {
+      excludedReasons[m.modelId] = `CONTEXT_TOO_SMALL(${m.contextLength}<${minContextNeeded})`;
       return false;
     }
     return true;
@@ -284,6 +350,11 @@ export async function selectRankedCandidatesForTask(
 
     if (isCooling) score -= 180;
 
+    // Strongly prefer verified $0 free models even when paid fallback is permitted
+    if (m.freeVerified && isFreeVariantSlug(m.modelId)) {
+      score += 95;
+    }
+
     if (m.preferredRank !== null) {
       score += Math.max(0, 120 - m.preferredRank * 5);
     }
@@ -292,7 +363,7 @@ export async function selectRankedCandidatesForTask(
       score += Math.max(0, 60 - fbIdx * 3);
     }
 
-    score += taskSuitabilityBonus(m, params.task);
+    score += taskSuitabilityBonus(m, params.task, params.complexity);
 
     const totalRuns = m.successCount + m.failCount;
     if (totalRuns > 0) {
@@ -313,10 +384,38 @@ export async function selectRankedCandidatesForTask(
 
   const ranked = [...eligible].sort((a, b) => scoreModel(b) - scoreModel(a));
 
+  if (controlCfg.singleModelLock && pinnedModelId) {
+    const lockedMatch = ranked.find((r) => r.modelId.toLowerCase() === pinnedModelId!.toLowerCase());
+    const lockedCandidates = lockedMatch ? [lockedMatch] : [];
+    const lockedIds = lockedMatch
+      ? [lockedMatch.modelId]
+      : !enforceFree || isFreeVariantSlug(pinnedModelId)
+        ? [pinnedModelId]
+        : [];
+    return {
+      task: params.task,
+      complexity: params.complexity,
+      selectionMode: 'specific',
+      freeOnlyMode: controlCfg.freeOnlyMode,
+      allowPaidFallback: controlCfg.allowPaidFallback,
+      textOnlyMode: controlCfg.textOnlyMode,
+      singleModelLock: true,
+      autoSelectEnabled: controlCfg.autoSelectEnabled,
+      pinnedModelId,
+      rankedCandidates: lockedCandidates,
+      candidateIds: lockedIds,
+      excludedReasons,
+    };
+  }
+
   return {
     task: params.task,
+    complexity: params.complexity,
     selectionMode,
     freeOnlyMode: controlCfg.freeOnlyMode,
+    allowPaidFallback: controlCfg.allowPaidFallback,
+    textOnlyMode: controlCfg.textOnlyMode,
+    singleModelLock: false,
     autoSelectEnabled: controlCfg.autoSelectEnabled,
     pinnedModelId,
     rankedCandidates: ranked,

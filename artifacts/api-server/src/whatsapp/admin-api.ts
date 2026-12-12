@@ -8,6 +8,7 @@ import {
   ensureCapableOpenRouterPool,
   getDynamicFreeModelsForModality,
   getEffectiveOpenRouterPresets,
+  invalidateAiProvidersCache,
   refreshLiveOpenRouterCatalog,
   resolveSharedEncryptedKeyForType,
   runBotDryRunTest,
@@ -16,9 +17,11 @@ import {
   upsertAiModelSync,
 } from './ai-router.js';
 import {
+  acknowledgeBudgetAlerts,
   deleteOpenRouterPoolKey,
   fetchOpenRouterKeyQuota,
   getAiControlConfig,
+  getAiSpendAndUsageAnalytics,
   importAndTestOpenRouterKeys,
   listOpenRouterPoolKeys,
   maskApiKey,
@@ -227,10 +230,18 @@ async function getBody(req: http.IncomingMessage, res: http.ServerResponse): Pro
 
 function phoneDetails(raw: unknown): { digits: string; candidates: string[] } | null {
   if (typeof raw !== 'string') return null;
-  const digits = raw.replace(/\D/g, '');
+  let digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('00') && digits.length > 10) {
+    digits = digits.slice(2);
+  }
   if (digits.length < 9 || digits.length > 15) return null;
 
-  const international = digits.startsWith('0') ? `254${digits.slice(1)}` : digits;
+  const international =
+    digits.startsWith('2540') && digits.length === 13 && (digits[4] === '7' || digits[4] === '1')
+      ? `254${digits.slice(4)}`
+      : digits.startsWith('0')
+        ? `254${digits.slice(1)}`
+        : digits;
   const candidates = new Set([digits, international]);
   if (international.startsWith('254') && international.length === 12) {
     candidates.add(`0${international.slice(3)}`);
@@ -415,6 +426,7 @@ async function syncCapableOpenRouterProviders(pool: Pool, body: JsonObject, res:
     forceInsertNeedsKey: false,
     preferFreeFirst,
   });
+  invalidateAiProvidersCache();
   const healResult = await runSelfHealingAiCycle(pool, { force: true, reason: 'manual_sync' }).catch(() => ({
     fixedCount: 0,
     verifiedText: [],
@@ -524,6 +536,14 @@ async function selectActiveBotModel(pool: Pool, body: JsonObject, res: http.Serv
         .query(`UPDATE ai_providers SET priority = 1, enabled = true, updated_at = NOW() WHERE id = $1`, [promoteId])
         .catch(() => {});
     }
+  }
+  invalidateAiProvidersCache();
+  if (textRaw !== undefined) {
+    const ctrlPatch: Record<string, unknown> = { preferredModelId: textModel ?? null };
+    if (typeof body.singleModelLock === 'boolean') {
+      ctrlPatch.singleModelLock = body.singleModelLock;
+    }
+    await saveAiControlConfig(pool, ctrlPatch).catch(() => {});
   }
 
   const primarySettings = userIds[0] ? await getUserBotSettings(pool, userIds[0]).catch(() => null) : null;
@@ -682,6 +702,7 @@ async function saveProvider(pool: Pool, body: JsonObject, res: http.ServerRespon
     enabled: provider.enabled,
     isDefault: provider.priority === 1,
   });
+  invalidateAiProvidersCache();
   sendJson(res, 200, { ok: true, provider: safeProvider(provider) });
 }
 
@@ -842,6 +863,7 @@ async function bulkSaveProviders(pool: Pool, body: JsonObject, res: http.ServerR
       isDefault: row.priority === 1,
     });
   }
+  invalidateAiProvidersCache();
 
   sendJson(res, 200, {
     ok: true,
@@ -898,6 +920,7 @@ async function deleteProvider(pool: Pool, body: JsonObject, res: http.ServerResp
       sendJson(res, 404, { error: 'That AI worker was already removed.' });
       return;
     }
+    invalidateAiProvidersCache();
     sendJson(res, 200, { ok: true, deletedId: deleted.rows[0].id, deletedName: deleted.rows[0].name });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
@@ -1140,7 +1163,7 @@ async function connectWhatsApp(
       method,
       phoneNumber: phone.digits,
       freshAuth: true,
-      waitForCodeMs: 12_000,
+      waitForCodeMs: 20_000,
     });
     const qrDataUrl = result.qr ? await QRCode.toDataURL(result.qr, { width: 280, margin: 2 }) : null;
     sendJson(res, 200, {
@@ -1932,7 +1955,7 @@ export async function handleAdminApiRequest(
       const taskFilter = u.searchParams.get('task')?.trim() || undefined;
       const searchFilter = u.searchParams.get('search')?.trim() || undefined;
 
-      const [config, quota, allModels, filteredModels, historyRes, auditRes, keyPool, keySummary] = await Promise.all([
+      const [config, quota, allModels, filteredModels, historyRes, auditRes, keyPool, keySummary, analytics] = await Promise.all([
         getAiControlConfig(pool),
         fetchOpenRouterKeyQuota(pool, false),
         listRegistryModels(pool),
@@ -1962,6 +1985,7 @@ export async function handleAdminApiRequest(
           .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
         listOpenRouterPoolKeys(pool),
         summarizeOpenRouterKeyPool(pool),
+        getAiSpendAndUsageAnalytics(pool).catch(() => null),
       ]);
 
       const modelsList = filteredModels ?? allModels;
@@ -2004,6 +2028,7 @@ export async function handleAdminApiRequest(
       sendJson(res, 200, {
         config,
         quota,
+        analytics,
         summaryCounts,
         keyPool,
         keySummary,
@@ -2031,6 +2056,13 @@ export async function handleAdminApiRequest(
           createdAt: r.created_at ? new Date(String(r.created_at)).toISOString() : new Date().toISOString(),
         })),
       });
+      return true;
+    }
+
+    if (req.method === 'GET' && pathname === '/admin/api/ai-control/analytics') {
+      await ensurePlatformTables(pool).catch(() => {});
+      const analytics = await getAiSpendAndUsageAnalytics(pool);
+      sendJson(res, 200, { ok: true, analytics });
       return true;
     }
 
@@ -2068,6 +2100,7 @@ export async function handleAdminApiRequest(
       '/admin/api/ai-control/test-due',
       '/admin/api/ai-control/model-config',
       '/admin/api/ai-control/settings',
+      '/admin/api/ai-control/alerts/ack',
       '/admin/api/ai-control/keys/upload',
       '/admin/api/ai-control/keys/test',
       '/admin/api/ai-control/keys/test-all',
@@ -2181,18 +2214,64 @@ export async function handleAdminApiRequest(
       } else if (pathname === '/admin/api/ai-control/settings') {
         const patch: Record<string, unknown> = {};
         if (typeof body.freeOnlyMode === 'boolean') patch.freeOnlyMode = body.freeOnlyMode;
+        if (typeof body.allowPaidFallback === 'boolean') patch.allowPaidFallback = body.allowPaidFallback;
+        if (typeof body.textOnlyMode === 'boolean') patch.textOnlyMode = body.textOnlyMode;
+        if (typeof body.singleModelLock === 'boolean') patch.singleModelLock = body.singleModelLock;
         if (typeof body.autoSelectEnabled === 'boolean') patch.autoSelectEnabled = body.autoSelectEnabled;
         if (typeof body.useOpenRouterFreeRouter === 'boolean') {
           patch.useOpenRouterFreeRouter = body.useOpenRouterFreeRouter;
         }
-        if (typeof body.catalogSyncIntervalMinutes === 'number') {
+        if (typeof body.responseCacheEnabled === 'boolean') {
+          patch.responseCacheEnabled = body.responseCacheEnabled;
+        }
+        if (typeof body.autoSummarizeEnabled === 'boolean') {
+          patch.autoSummarizeEnabled = body.autoSummarizeEnabled;
+        }
+        if (typeof body.summarizeEveryMessages === 'number' && Number.isFinite(body.summarizeEveryMessages)) {
+          patch.summarizeEveryMessages = body.summarizeEveryMessages;
+        }
+        if (typeof body.maxInputTokensPerRequest === 'number' && Number.isFinite(body.maxInputTokensPerRequest)) {
+          patch.maxInputTokensPerRequest = body.maxInputTokensPerRequest;
+        }
+        if (typeof body.maxOutputTokensDefault === 'number' && Number.isFinite(body.maxOutputTokensDefault)) {
+          patch.maxOutputTokensDefault = body.maxOutputTokensDefault;
+        }
+        if (typeof body.globalDailyBudgetUsd === 'number' && Number.isFinite(body.globalDailyBudgetUsd)) {
+          patch.globalDailyBudgetUsd = body.globalDailyBudgetUsd;
+        }
+        if (typeof body.globalMonthlyBudgetUsd === 'number' && Number.isFinite(body.globalMonthlyBudgetUsd)) {
+          patch.globalMonthlyBudgetUsd = body.globalMonthlyBudgetUsd;
+        }
+        if (typeof body.globalDailyRequestCap === 'number' && Number.isFinite(body.globalDailyRequestCap)) {
+          patch.globalDailyRequestCap = body.globalDailyRequestCap;
+        }
+        if (typeof body.perUserDailyRequestCap === 'number' && Number.isFinite(body.perUserDailyRequestCap)) {
+          patch.perUserDailyRequestCap = body.perUserDailyRequestCap;
+        }
+        if (typeof body.perUserDailyBudgetUsd === 'number' && Number.isFinite(body.perUserDailyBudgetUsd)) {
+          patch.perUserDailyBudgetUsd = body.perUserDailyBudgetUsd;
+        }
+        if (typeof body.budgetAlertThresholdPct === 'number' && Number.isFinite(body.budgetAlertThresholdPct)) {
+          patch.budgetAlertThresholdPct = body.budgetAlertThresholdPct;
+        }
+        if (
+          body.featureDailyRequestCaps &&
+          typeof body.featureDailyRequestCaps === 'object' &&
+          !Array.isArray(body.featureDailyRequestCaps)
+        ) {
+          patch.featureDailyRequestCaps = body.featureDailyRequestCaps;
+        }
+        if (typeof body.catalogSyncIntervalMinutes === 'number' && Number.isFinite(body.catalogSyncIntervalMinutes)) {
           patch.catalogSyncIntervalMinutes = body.catalogSyncIntervalMinutes;
         }
-        if (typeof body.testFrequencyMinutes === 'number') {
+        if (typeof body.testFrequencyMinutes === 'number' && Number.isFinite(body.testFrequencyMinutes)) {
           patch.testFrequencyMinutes = body.testFrequencyMinutes;
         }
-        if (typeof body.maxTestsPerCycle === 'number') {
+        if (typeof body.maxTestsPerCycle === 'number' && Number.isFinite(body.maxTestsPerCycle)) {
           patch.maxTestsPerCycle = body.maxTestsPerCycle;
+        }
+        if (typeof body.keyRecheckIntervalHours === 'number' && Number.isFinite(body.keyRecheckIntervalHours)) {
+          patch.keyRecheckIntervalHours = body.keyRecheckIntervalHours;
         }
         if (body.preferredModelId === null || typeof body.preferredModelId === 'string') {
           patch.preferredModelId = body.preferredModelId;
@@ -2204,21 +2283,31 @@ export async function handleAdminApiRequest(
           patch.fallbackOrder = body.fallbackOrder;
         }
         const config = await saveAiControlConfig(pool, patch);
+        const analytics = await getAiSpendAndUsageAnalytics(pool).catch(() => null);
         recordWorkerActivity({
           category: 'system',
-          summary: `Updated AI Control Center settings (Free-Only: ${config.freeOnlyMode ? 'ON' : 'OFF'})`,
-          detail: `Auto-select: ${config.autoSelectEnabled ? 'ON' : 'OFF'} · Test every ${config.testFrequencyMinutes}m`,
+          summary: `Updated AI Control Center settings (Free-Only: ${config.freeOnlyMode ? 'ON' : 'OFF'} · Paid Fallback: ${config.allowPaidFallback ? 'ON' : 'OFF'} · Cache: ${config.responseCacheEnabled ? 'ON' : 'OFF'})`,
+          detail: `Daily Cap: $${config.globalDailyBudgetUsd.toFixed(2)} / ${config.globalDailyRequestCap} reqs · Max In/Out: ${config.maxInputTokensPerRequest}/${config.maxOutputTokensDefault}`,
           ok: true,
         });
-        sendJson(res, 200, { ok: true, config });
+        sendJson(res, 200, { ok: true, config, analytics });
+        return true;
+      } else if (pathname === '/admin/api/ai-control/alerts/ack') {
+        const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        const ids = Array.isArray(body.ids)
+          ? body.ids.filter((x): x is string => typeof x === 'string' && uuidPattern.test(x.trim())).map((x) => x.trim())
+          : undefined;
+        const acknowledgedCount = await acknowledgeBudgetAlerts(pool, ids);
+        const analytics = await getAiSpendAndUsageAnalytics(pool).catch(() => null);
+        sendJson(res, 200, { ok: true, acknowledgedCount, analytics });
         return true;
       } else if (pathname === '/admin/api/ai-control/keys/upload') {
         await ensurePlatformTables(pool).catch(() => {});
-        const rawText = typeof body.rawText === 'string' ? body.rawText.slice(0, 60_000) : undefined;
+        const rawText = typeof body.rawText === 'string' ? body.rawText.slice(0, 120_000) : undefined;
         const keysArr = Array.isArray(body.keys)
           ? body.keys
               .filter((k): k is { label?: string; key?: string } => Boolean(k && typeof k === 'object'))
-              .slice(0, 30)
+              .slice(0, 200)
           : undefined;
         const autoTest = body.autoTest !== false;
         const out = await importAndTestOpenRouterKeys(pool, {
@@ -2244,7 +2333,10 @@ export async function handleAdminApiRequest(
           sendJson(res, 400, { error: 'Valid key id is required.' });
           return true;
         }
-        const out = await testSingleOpenRouterPoolKey(pool, id);
+        const out = await testSingleOpenRouterPoolKey(pool, id, {
+          mode: body.mode === 'live_chat' ? 'live_chat' : 'zero_credit',
+          modelId: typeof body.modelId === 'string' ? body.modelId.trim() : undefined,
+        });
         sendJson(res, out.key ? 200 : 404, out);
         return true;
       } else if (pathname === '/admin/api/ai-control/keys/test-all') {

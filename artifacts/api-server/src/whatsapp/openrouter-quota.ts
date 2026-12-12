@@ -6,10 +6,34 @@ import { sanitizeShortText } from './behavior-store.js';
 export const ACTIVE_KEY_BATCH_SIZE = 10;
 export const KEY_RECHECK_INTERVAL_HOURS_DEFAULT = 24;
 
+export type AiUsageFeature =
+  | 'chat'
+  | 'translate'
+  | 'probe'
+  | 'summarize'
+  | 'personality'
+  | 'document'
+  | 'media';
+
 export interface AiControlConfig {
   freeOnlyMode: boolean;
+  allowPaidFallback: boolean;
+  textOnlyMode: boolean;
+  singleModelLock: boolean;
   autoSelectEnabled: boolean;
   useOpenRouterFreeRouter: boolean;
+  responseCacheEnabled: boolean;
+  autoSummarizeEnabled: boolean;
+  summarizeEveryMessages: number;
+  maxInputTokensPerRequest: number;
+  maxOutputTokensDefault: number;
+  globalDailyBudgetUsd: number;
+  globalMonthlyBudgetUsd: number;
+  globalDailyRequestCap: number;
+  perUserDailyRequestCap: number;
+  perUserDailyBudgetUsd: number;
+  featureDailyRequestCaps: Record<AiUsageFeature, number>;
+  budgetAlertThresholdPct: number;
   catalogSyncIntervalMinutes: number;
   testFrequencyMinutes: number;
   maxTestsPerCycle: number;
@@ -97,10 +121,35 @@ export interface OpenRouterQuotaSnapshot {
   poolSummary?: OpenRouterKeyPoolSummary;
 }
 
+export const DEFAULT_FEATURE_DAILY_CAPS: Record<AiUsageFeature, number> = {
+  chat: 2000,
+  translate: 250,
+  probe: 40,
+  summarize: 150,
+  personality: 80,
+  document: 150,
+  media: 100,
+};
+
 export const DEFAULT_AI_CONTROL_CONFIG: AiControlConfig = {
   freeOnlyMode: true,
+  allowPaidFallback: false,
+  textOnlyMode: true,
+  singleModelLock: false,
   autoSelectEnabled: true,
   useOpenRouterFreeRouter: true,
+  responseCacheEnabled: true,
+  autoSummarizeEnabled: true,
+  summarizeEveryMessages: 14,
+  maxInputTokensPerRequest: 6000,
+  maxOutputTokensDefault: 600,
+  globalDailyBudgetUsd: 0.5,
+  globalMonthlyBudgetUsd: 5.0,
+  globalDailyRequestCap: 2500,
+  perUserDailyRequestCap: 150,
+  perUserDailyBudgetUsd: 0.15,
+  featureDailyRequestCaps: { ...DEFAULT_FEATURE_DAILY_CAPS },
+  budgetAlertThresholdPct: 80,
   catalogSyncIntervalMinutes: 360,
   testFrequencyMinutes: 1440,
   maxTestsPerCycle: 1,
@@ -151,7 +200,24 @@ let localDailyDate = new Date().toISOString().slice(0, 10);
 let localDailyCalls = 0;
 let runtimeDailyExhaustedUntil = 0;
 const runtimeKeyExhaustedUntil = new Map<string, number>();
+const keyRpmTimestamps = new Map<string, number[]>();
+const keyInFlightCount = new Map<string, number>();
+let activeBatchCursor = 0;
 let lastLegacyKeySyncAt = 0;
+
+interface CachedDecryptedPoolRow {
+  key: string;
+  keyHash: string;
+  status: string;
+  dailyRemaining: number | null;
+  cooldownUntil: string | null;
+  lastUsedMs: number;
+}
+let cachedPoolRows: { rows: CachedDecryptedPoolRow[]; loadedAt: number } | null = null;
+
+export function invalidateOpenRouterPoolCache(): void {
+  cachedPoolRows = null;
+}
 
 function parseSettingJson(raw: unknown): Record<string, unknown> | null {
   if (!raw) return null;
@@ -172,6 +238,12 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function clampFloat(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n * 10000) / 10000));
 }
 
 function normalizeControlConfig(raw: Record<string, unknown> | null): AiControlConfig {
@@ -198,11 +270,43 @@ function normalizeControlConfig(raw: Record<string, unknown> | null): AiControlC
       ? obj.preferredModelId.trim().slice(0, 140)
       : null;
 
+  const rawCaps =
+    obj.featureDailyRequestCaps && typeof obj.featureDailyRequestCaps === 'object' && !Array.isArray(obj.featureDailyRequestCaps)
+      ? (obj.featureDailyRequestCaps as Record<string, unknown>)
+      : {};
+  const featureDailyRequestCaps: Record<AiUsageFeature, number> = {
+    chat: clampInt(rawCaps.chat, DEFAULT_FEATURE_DAILY_CAPS.chat, 0, 100_000),
+    translate: clampInt(rawCaps.translate, DEFAULT_FEATURE_DAILY_CAPS.translate, 0, 50_000),
+    probe: clampInt(rawCaps.probe, DEFAULT_FEATURE_DAILY_CAPS.probe, 0, 5_000),
+    summarize: clampInt(rawCaps.summarize, DEFAULT_FEATURE_DAILY_CAPS.summarize, 0, 50_000),
+    personality: clampInt(rawCaps.personality, DEFAULT_FEATURE_DAILY_CAPS.personality, 0, 50_000),
+    document: clampInt(rawCaps.document, DEFAULT_FEATURE_DAILY_CAPS.document, 0, 50_000),
+    media: clampInt(rawCaps.media, DEFAULT_FEATURE_DAILY_CAPS.media, 0, 50_000),
+  };
+
+  const freeOnlyMode = obj.freeOnlyMode === undefined ? true : Boolean(obj.freeOnlyMode);
+  const allowPaidFallback = freeOnlyMode ? false : Boolean(obj.allowPaidFallback);
+
   return {
-    freeOnlyMode: obj.freeOnlyMode === undefined ? true : Boolean(obj.freeOnlyMode),
+    freeOnlyMode,
+    allowPaidFallback,
+    textOnlyMode: obj.textOnlyMode === undefined ? true : Boolean(obj.textOnlyMode),
+    singleModelLock: obj.singleModelLock === undefined ? false : Boolean(obj.singleModelLock),
     autoSelectEnabled: obj.autoSelectEnabled === undefined ? true : Boolean(obj.autoSelectEnabled),
     useOpenRouterFreeRouter:
       obj.useOpenRouterFreeRouter === undefined ? true : Boolean(obj.useOpenRouterFreeRouter),
+    responseCacheEnabled: obj.responseCacheEnabled === undefined ? true : Boolean(obj.responseCacheEnabled),
+    autoSummarizeEnabled: obj.autoSummarizeEnabled === undefined ? true : Boolean(obj.autoSummarizeEnabled),
+    summarizeEveryMessages: clampInt(obj.summarizeEveryMessages, 14, 6, 60),
+    maxInputTokensPerRequest: clampInt(obj.maxInputTokensPerRequest, 6000, 800, 64000),
+    maxOutputTokensDefault: clampInt(obj.maxOutputTokensDefault, 600, 120, 4096),
+    globalDailyBudgetUsd: clampFloat(obj.globalDailyBudgetUsd, 0.5, 0, 1000),
+    globalMonthlyBudgetUsd: clampFloat(obj.globalMonthlyBudgetUsd, 5.0, 0, 10000),
+    globalDailyRequestCap: clampInt(obj.globalDailyRequestCap, 2500, 0, 200000),
+    perUserDailyRequestCap: clampInt(obj.perUserDailyRequestCap, 150, 0, 20000),
+    perUserDailyBudgetUsd: clampFloat(obj.perUserDailyBudgetUsd, 0.15, 0, 500),
+    featureDailyRequestCaps,
+    budgetAlertThresholdPct: clampInt(obj.budgetAlertThresholdPct, 80, 50, 99),
     catalogSyncIntervalMinutes: clampInt(obj.catalogSyncIntervalMinutes, 360, 15, 1440),
     testFrequencyMinutes: clampInt(obj.testFrequencyMinutes, 1440, 15, 1440),
     maxTestsPerCycle: clampInt(obj.maxTestsPerCycle, 1, 1, 15),
@@ -238,6 +342,10 @@ export async function saveAiControlConfig(
     ...patch,
     taskPreferredModels: patch.taskPreferredModels !== undefined ? patch.taskPreferredModels : current.taskPreferredModels,
     fallbackOrder: patch.fallbackOrder !== undefined ? patch.fallbackOrder : current.fallbackOrder,
+    featureDailyRequestCaps:
+      patch.featureDailyRequestCaps !== undefined
+        ? { ...current.featureDailyRequestCaps, ...patch.featureDailyRequestCaps }
+        : current.featureDailyRequestCaps,
   } as unknown as Record<string, unknown>);
 
   await pool
@@ -307,7 +415,7 @@ export async function syncLegacyKeysIntoPool(pool: Pool, force = false): Promise
        FROM ai_providers
        WHERE provider_type = 'openrouter' AND COALESCE(encrypted_api_key, '') <> ''
        ORDER BY enabled DESC, priority ASC, updated_at DESC NULLS LAST
-       LIMIT 30`
+       LIMIT 250`
     )
     .catch(() => ({ rows: [] as Array<{ name: string; encrypted_api_key: string; priority: number }> }));
 
@@ -461,41 +569,62 @@ export async function summarizeOpenRouterKeyPool(pool: Pool): Promise<OpenRouter
   };
 }
 
+function pruneKeyRpm(keyHash: string, nowMs = Date.now()): number {
+  const arr = keyRpmTimestamps.get(keyHash);
+  if (!arr || arr.length === 0) return 0;
+  const cutoff = nowMs - 60_000;
+  let firstValid = 0;
+  while (firstValid < arr.length && arr[firstValid] < cutoff) {
+    firstValid += 1;
+  }
+  if (firstValid > 0) {
+    arr.splice(0, firstValid);
+  }
+  if (arr.length === 0) keyRpmTimestamps.delete(keyHash);
+  return arr.length;
+}
+
+export function trackKeyInFlight(apiKey: string, delta: 1 | -1): void {
+  if (!apiKey) return;
+  const kh = hashApiKey(apiKey);
+  const next = Math.max(0, (keyInFlightCount.get(kh) ?? 0) + delta);
+  if (next === 0) keyInFlightCount.delete(kh);
+  else keyInFlightCount.set(kh, next);
+}
+
+export function getKeyWaitSlotDelayMs(apiKeys: string[]): number {
+  if (!apiKeys.length) return 0;
+  const now = Date.now();
+  let minLoad = Infinity;
+  for (const k of apiKeys.slice(0, ACTIVE_KEY_BATCH_SIZE)) {
+    const kh = hashApiKey(k);
+    const rpm = pruneKeyRpm(kh, now);
+    const inflight = keyInFlightCount.get(kh) ?? 0;
+    const load = rpm + inflight;
+    if (load < minLoad) minLoad = load;
+  }
+  if (minLoad < 16) return 0;
+  if (minLoad < 19) return 180 + Math.floor(Math.random() * 240);
+  return 450 + Math.floor(Math.random() * 550);
+}
+
 /**
  * Selects up to 10 best healthy/ready keys as the Active Working Batch ("Pick 10"),
- * rotating least-recently-used among those 10 to distribute RPM load. If any of the
- * 10 exceed quota/rate limits, remaining healthy keys from the database reserve (#11+)
- * automatically follow immediately so requests fail over smoothly into DB reserve.
+ * rotating atomically across concurrent requests and keeping per-key RPM below 20 RPM.
+ * If any of the 10 exceed quota/rate limits, remaining healthy keys from the database
+ * reserve (#11+) automatically follow immediately so requests fail over smoothly.
  */
 export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
-  await syncLegacyKeysIntoPool(pool);
+  const now = Date.now();
+  let baseRows: CachedDecryptedPoolRow[];
 
-  const poolRes = await pool
-    .query<{
-      encrypted_api_key: string;
-      key_hash: string;
-      status: string;
-      daily_remaining: number | null;
-      cooldown_until: string | null;
-      last_used_at: string | null;
-      priority: number;
-    }>(
-      `SELECT encrypted_api_key, key_hash, status, daily_remaining, cooldown_until, last_used_at, priority
-       FROM openrouter_api_keys
-       WHERE enabled = true AND status <> 'INVALID' AND status <> 'DISABLED'
-       ORDER BY
-         CASE WHEN status = 'ACTIVE' AND (daily_remaining IS NULL OR daily_remaining > 0) THEN 0
-              WHEN status = 'UNTESTED' THEN 1
-              WHEN status = 'RATE_LIMITED' THEN 2
-              WHEN status = 'QUOTA_EXHAUSTED' THEN 4
-              ELSE 3 END ASC,
-         CASE WHEN cooldown_until IS NULL OR cooldown_until <= NOW() THEN 0 ELSE 1 END ASC,
-         priority ASC,
-         daily_remaining DESC NULLS LAST,
-         created_at ASC`
-    )
-    .catch(() => ({
-      rows: [] as Array<{
+  if (cachedPoolRows && now - cachedPoolRows.loadedAt < 4_000) {
+    baseRows = cachedPoolRows.rows;
+  } else {
+    await syncLegacyKeysIntoPool(pool);
+
+    const poolRes = await pool
+      .query<{
         encrypted_api_key: string;
         key_hash: string;
         status: string;
@@ -503,39 +632,98 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
         cooldown_until: string | null;
         last_used_at: string | null;
         priority: number;
-      }>,
-    }));
+      }>(
+        `SELECT encrypted_api_key, key_hash, status, daily_remaining, cooldown_until, last_used_at, priority
+         FROM openrouter_api_keys
+         WHERE enabled = true AND status <> 'INVALID' AND status <> 'DISABLED'
+         ORDER BY
+           CASE WHEN status = 'ACTIVE' AND (daily_remaining IS NULL OR daily_remaining > 0) THEN 0
+                WHEN status = 'UNTESTED' THEN 1
+                WHEN status = 'RATE_LIMITED' THEN 2
+                WHEN status = 'QUOTA_EXHAUSTED' THEN 4
+                ELSE 3 END ASC,
+           CASE WHEN cooldown_until IS NULL OR cooldown_until <= NOW() THEN 0 ELSE 1 END ASC,
+           priority ASC,
+           daily_remaining DESC NULLS LAST,
+           created_at ASC`
+      )
+      .catch(() => ({
+        rows: [] as Array<{
+          encrypted_api_key: string;
+          key_hash: string;
+          status: string;
+          daily_remaining: number | null;
+          cooldown_until: string | null;
+          last_used_at: string | null;
+          priority: number;
+        }>,
+      }));
 
-  const now = Date.now();
-  const readyRows: Array<{ key: string; lastUsedMs: number }> = [];
-  const backupKeys: string[] = [];
-  const seen = new Set<string>();
-
-  for (const row of poolRes.rows) {
-    try {
-      const dec = decryptWorkerSecret(row.encrypted_api_key).trim();
-      if (!dec || seen.has(dec)) continue;
-      seen.add(dec);
-      const isCooling = isRowCoolingDown(row, now);
-      const isExhausted = isRowExhausted(row);
-      if (!isCooling && !isExhausted) {
+    const parsed: CachedDecryptedPoolRow[] = [];
+    const seen = new Set<string>();
+    for (const row of poolRes.rows) {
+      try {
+        const dec = decryptWorkerSecret(row.encrypted_api_key).trim();
+        if (!dec || seen.has(dec)) continue;
+        seen.add(dec);
         const lu = row.last_used_at ? Date.parse(row.last_used_at) : 0;
-        readyRows.push({ key: dec, lastUsedMs: Number.isFinite(lu) ? lu : 0 });
-      } else {
-        backupKeys.push(dec);
+        parsed.push({
+          key: dec,
+          keyHash: row.key_hash,
+          status: row.status,
+          dailyRemaining: row.daily_remaining,
+          cooldownUntil: row.cooldown_until,
+          lastUsedMs: Number.isFinite(lu) ? lu : 0,
+        });
+      } catch {
+        // ignore corrupted entry
       }
-    } catch {
-      // ignore corrupted entry
+    }
+    baseRows = parsed;
+    cachedPoolRows = { rows: baseRows, loadedAt: now };
+  }
+
+  const readyRows: Array<CachedDecryptedPoolRow & { rpm: number; inflight: number }> = [];
+  const backupKeys: string[] = [];
+
+  for (const row of baseRows) {
+    const isCooling = isRowCoolingDown({ key_hash: row.keyHash, cooldown_until: row.cooldownUntil }, now);
+    const isExhausted = isRowExhausted({ status: row.status, daily_remaining: row.dailyRemaining });
+    if (!isCooling && !isExhausted) {
+      readyRows.push({
+        ...row,
+        rpm: pruneKeyRpm(row.keyHash, now),
+        inflight: keyInFlightCount.get(row.keyHash) ?? 0,
+      });
+    } else {
+      backupKeys.push(row.key);
     }
   }
 
-  // Active working batch = first 10 healthy keys (balanced by least-recently-used),
-  // followed by remaining DB reserve keys (#11+), then cooling backups as last resort.
-  const activeBatch10 = readyRows
-    .slice(0, ACTIVE_KEY_BATCH_SIZE)
-    .sort((a, b) => a.lastUsedMs - b.lastUsedMs)
+  // Active working batch = first 10 healthy keys.
+  // Distribute 100+ simultaneous users across all 10 keys evenly:
+  // prefer keys well under OpenRouter's 20 RPM limit + lowest in-flight count, rotated by atomic cursor.
+  const activeSlice = readyRows.slice(0, ACTIVE_KEY_BATCH_SIZE);
+  let activeBatch10: string[] = [];
+  if (activeSlice.length > 0) {
+    const startOffset = activeBatchCursor % activeSlice.length;
+    activeBatchCursor = (activeBatchCursor + 1) % 1_000_000;
+    const rotated = [...activeSlice.slice(startOffset), ...activeSlice.slice(0, startOffset)];
+    rotated.sort((a, b) => {
+      const aHot = a.rpm + a.inflight >= 16 ? 1 : 0;
+      const bHot = b.rpm + b.inflight >= 16 ? 1 : 0;
+      if (aHot !== bHot) return aHot - bHot;
+      const loadDiff = a.inflight + Math.floor(a.rpm / 3) - (b.inflight + Math.floor(b.rpm / 3));
+      if (loadDiff !== 0) return loadDiff;
+      return 0;
+    });
+    activeBatch10 = rotated.map((r) => r.key);
+  }
+
+  const reserveKeys = readyRows
+    .slice(ACTIVE_KEY_BATCH_SIZE)
+    .sort((a, b) => a.inflight + a.rpm - (b.inflight + b.rpm))
     .map((r) => r.key);
-  const reserveKeys = readyRows.slice(ACTIVE_KEY_BATCH_SIZE).map((r) => r.key);
 
   const ordered = readyRows.length > 0 ? [...activeBatch10, ...reserveKeys, ...backupKeys] : backupKeys;
   if (ordered.length > 0) return ordered;
@@ -551,11 +739,12 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
     )
     .catch(() => ({ rows: [] as Array<{ encrypted_api_key: string }> }));
 
+  const seenFallback = new Set<string>();
   for (const row of res.rows) {
     try {
       const dec = decryptWorkerSecret(row.encrypted_api_key).trim();
-      if (dec && !seen.has(dec)) {
-        seen.add(dec);
+      if (dec && !seenFallback.has(dec)) {
+        seenFallback.add(dec);
         ordered.push(dec);
       }
     } catch {
@@ -563,7 +752,7 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
     }
   }
   const envKey = cleanEnv('OPENROUTER_API_KEY').trim();
-  if (envKey && !seen.has(envKey)) {
+  if (envKey && !seenFallback.has(envKey)) {
     ordered.push(envKey);
   }
   return ordered;
@@ -732,15 +921,47 @@ async function applyZeroCreditCheckToRow(pool: Pool, id: string, keyHash: string
   } else if (check.status === 'QUOTA_EXHAUSTED') {
     runtimeKeyExhaustedUntil.set(keyHash, Date.now() + 20 * 60_000);
   }
+  invalidateOpenRouterPoolCache();
+
+  // If OpenRouter did not explicitly return free_model_daily_requests, preserve or initialize
+  // UTC-day tracked 50/day free-tier request counters (or 1000/day if $10+ credits loaded).
+  const inferredDailyLimit =
+    check.dailyLimit !== null
+      ? check.dailyLimit
+      : check.isFreeTier
+        ? (check.limitAmount !== null && check.limitAmount >= 10 ? 1000 : 50)
+        : null;
 
   await pool
     .query(
       `UPDATE openrouter_api_keys
        SET status = $1,
            is_free_tier = $2,
-           daily_used = $3,
-           daily_limit = $4,
-           daily_remaining = $5,
+           daily_used = CASE
+             WHEN $3::int IS NOT NULL THEN $3::int
+             WHEN $1 = 'ACTIVE' AND (
+               last_checked_at IS NULL
+               OR DATE(COALESCE(last_used_at, last_checked_at) AT TIME ZONE 'UTC') < (NOW() AT TIME ZONE 'UTC')::date
+               OR COALESCE($7::double precision, 0) = 0 AND daily_used IS NULL
+             ) THEN 0
+             ELSE COALESCE(daily_used, 0)
+           END,
+           daily_limit = CASE
+             WHEN $4::int IS NOT NULL THEN $4::int
+             ELSE daily_limit
+           END,
+           daily_remaining = CASE
+             WHEN $5::int IS NOT NULL THEN $5::int
+             WHEN $1 = 'ACTIVE' AND $4::int IS NOT NULL THEN (
+               CASE
+                 WHEN last_checked_at IS NULL
+                   OR DATE(COALESCE(last_used_at, last_checked_at) AT TIME ZONE 'UTC') < (NOW() AT TIME ZONE 'UTC')::date
+                 THEN $4::int
+                 ELSE GREATEST(0, $4::int - COALESCE(daily_used, 0))
+               END
+             )
+             ELSE daily_remaining
+           END,
            usage_total = $6,
            usage_daily = $7,
            limit_amount = $8,
@@ -755,7 +976,7 @@ async function applyZeroCreditCheckToRow(pool: Pool, id: string, keyHash: string
         check.status,
         check.isFreeTier,
         check.dailyUsed,
-        check.dailyLimit,
+        inferredDailyLimit,
         check.dailyRemaining,
         check.usageTotal,
         check.usageDaily,
@@ -786,7 +1007,7 @@ export function parseOpenRouterKeysInput(params: {
   invalidLines: string[];
   truncatedCount: number;
 } {
-  const maxKeys = params.maxKeys ?? 25;
+  const maxKeys = params.maxKeys ?? 200;
   const candidates: Array<{ label?: string; rawKey: string }> = [];
 
   if (Array.isArray(params.keys)) {
@@ -913,8 +1134,9 @@ export async function importAndTestOpenRouterKeys(
   const parsed = parseOpenRouterKeysInput({
     rawText: params.rawText,
     keys: params.keys,
-    maxKeys: 25,
+    maxKeys: 200,
   });
+  invalidateOpenRouterPoolCache();
 
   if (parsed.validKeys.length === 0) {
     const [keys, poolSummary] = await Promise.all([
@@ -1072,11 +1294,19 @@ export async function importAndTestOpenRouterKeys(
 
 export async function testSingleOpenRouterPoolKey(
   pool: Pool,
-  id: string
+  id: string,
+  options?: { mode?: 'zero_credit' | 'live_chat'; modelId?: string }
 ): Promise<{
   ok: boolean;
   key?: OpenRouterPoolKeyRecord;
   check?: ZeroCreditKeyCheckResult;
+  liveProbe?: {
+    ok: boolean;
+    modelId: string;
+    httpStatus: number | null;
+    latencyMs: number;
+    message: string;
+  };
   poolSummary?: OpenRouterKeyPoolSummary;
   quota?: OpenRouterQuotaSnapshot;
   error?: string;
@@ -1102,23 +1332,106 @@ export async function testSingleOpenRouterPoolKey(
   const check = await verifyOpenRouterKeyZeroCredit(plainKey);
   await applyZeroCreditCheckToRow(pool, rowRes.rows[0].id, rowRes.rows[0].key_hash, check);
 
-  const [updatedRes, poolSummary, quota] = await Promise.all([
-    pool.query<Record<string, unknown>>(
-      `SELECT id::text AS id, label, masked_key, enabled, priority, status, is_free_tier,
-              daily_used, daily_limit, daily_remaining, usage_total, usage_daily,
-              limit_amount, limit_remaining, last_http_status, last_error,
-              last_checked_at, last_used_at, cooldown_until, created_at
-       FROM openrouter_api_keys WHERE id = $1::uuid LIMIT 1`,
-      [id]
-    ),
+  let liveProbe:
+    | { ok: boolean; modelId: string; httpStatus: number | null; latencyMs: number; message: string }
+    | undefined;
+
+  if (options?.mode === 'live_chat' && check.status !== 'INVALID') {
+    const cfg = await getAiControlConfig(pool).catch(() => DEFAULT_AI_CONTROL_CONFIG);
+    const chosenModel =
+      (options.modelId && isFreeVariantSlug(options.modelId) ? options.modelId.trim() : null) ||
+      (cfg.preferredModelId && isFreeVariantSlug(cfg.preferredModelId) ? cfg.preferredModelId : null) ||
+      'openrouter/free';
+    const t0 = Date.now();
+    try {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${plainKey}`,
+          'HTTP-Referer': 'https://ultimatebot.vercel.app',
+          'X-Title': 'Ultimate Bot Key Test',
+        },
+        body: JSON.stringify({
+          model: chosenModel,
+          max_tokens: 6,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const latencyMs = Date.now() - t0;
+      if (res.ok) {
+        recordOpenRouterCall(res.status, undefined, plainKey, pool);
+        const probeJson = (await res.json().catch(() => null)) as {
+          model?: string;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        } | null;
+        void recordAiUsageTelemetry(pool, {
+          userId: null,
+          modelId: probeJson?.model || chosenModel,
+          feature: 'probe',
+          promptTokens: probeJson?.usage?.prompt_tokens ?? 12,
+          completionTokens: probeJson?.usage?.completion_tokens ?? 4,
+          estimatedCostUsd: 0,
+          isFree: isFreeVariantSlug(chosenModel),
+          apiKey: plainKey,
+          status: 'ok',
+          latencyMs,
+        });
+        liveProbe = {
+          ok: true,
+          modelId: chosenModel,
+          httpStatus: res.status,
+          latencyMs,
+          message: `Live chat OK on ${chosenModel} (${latencyMs}ms)`,
+        };
+      } else {
+        const errText = await res.text().catch(() => '');
+        recordOpenRouterCall(res.status, errText, plainKey, pool);
+        void recordAiUsageTelemetry(pool, {
+          userId: null,
+          modelId: chosenModel,
+          feature: 'probe',
+          promptTokens: 0,
+          completionTokens: 0,
+          estimatedCostUsd: 0,
+          isFree: isFreeVariantSlug(chosenModel),
+          apiKey: plainKey,
+          status: 'error',
+          latencyMs,
+          errorReason: `HTTP ${res.status}: ${errText.slice(0, 120)}`,
+        });
+        liveProbe = {
+          ok: false,
+          modelId: chosenModel,
+          httpStatus: res.status,
+          latencyMs,
+          message: `HTTP ${res.status}: ${errText.slice(0, 120) || res.statusText}`,
+        };
+      }
+    } catch (err) {
+      liveProbe = {
+        ok: false,
+        modelId: chosenModel,
+        httpStatus: null,
+        latencyMs: Date.now() - t0,
+        message: err instanceof Error ? err.message.slice(0, 120) : 'Live probe timed out',
+      };
+    }
+  }
+
+  const [allKeys, poolSummary, quota] = await Promise.all([
+    listOpenRouterPoolKeys(pool),
     summarizeOpenRouterKeyPool(pool),
     fetchOpenRouterKeyQuota(pool, true),
   ]);
+  const updatedKey = allKeys.find((k) => k.id === id);
 
   return {
-    ok: check.ok,
-    key: updatedRes.rows[0] ? mapPoolKeyRow(updatedRes.rows[0]) : undefined,
+    ok: liveProbe ? liveProbe.ok : check.ok,
+    key: updatedKey,
     check,
+    liveProbe,
     poolSummary,
     quota,
   };
@@ -1334,6 +1647,7 @@ export async function updateOpenRouterPoolKey(
                last_checked_at, last_used_at, cooldown_until, created_at`,
     [enabled, label, priority, nextStatus, id]
   );
+  invalidateOpenRouterPoolCache();
   return updated.rows[0] ? mapPoolKeyRow(updated.rows[0]) : null;
 }
 
@@ -1341,6 +1655,7 @@ export async function deleteOpenRouterPoolKey(pool: Pool, id: string): Promise<b
   const del = await pool
     .query(`DELETE FROM openrouter_api_keys WHERE id = $1::uuid`, [id])
     .catch(() => ({ rowCount: 0 }));
+  invalidateOpenRouterPoolCache();
   return (del.rowCount ?? 0) > 0;
 }
 
@@ -1376,8 +1691,12 @@ export function recordOpenRouterCall(
     Boolean(detailText && /per[- ]?day|daily|free[- ]models[- ]per[- ]day|requests per day/i.test(detailText));
 
   if (keyHash) {
+    const arr = keyRpmTimestamps.get(keyHash) ?? [];
+    arr.push(now);
+    keyRpmTimestamps.set(keyHash, arr);
     if (isDailyExhaustedErr) {
       runtimeKeyExhaustedUntil.set(keyHash, now + 20 * 60_000);
+      invalidateOpenRouterPoolCache();
       if (pool) {
         void pool
           .query(
@@ -1396,6 +1715,7 @@ export function recordOpenRouterCall(
       }
     } else if (statusCode === 401 || statusCode === 403) {
       runtimeKeyExhaustedUntil.set(keyHash, now + 60 * 60_000);
+      invalidateOpenRouterPoolCache();
       if (pool) {
         void pool
           .query(
@@ -1412,6 +1732,7 @@ export function recordOpenRouterCall(
       }
     } else if (statusCode === 429) {
       runtimeKeyExhaustedUntil.set(keyHash, now + 90_000);
+      invalidateOpenRouterPoolCache();
       if (pool) {
         void pool
           .query(
@@ -1428,13 +1749,31 @@ export function recordOpenRouterCall(
       }
     } else if (statusCode && statusCode >= 200 && statusCode < 300) {
       runtimeKeyExhaustedUntil.delete(keyHash);
+      if (cachedPoolRows) {
+        const match = cachedPoolRows.rows.find((r) => r.keyHash === keyHash);
+        if (match) {
+          match.status = 'ACTIVE';
+          if (typeof match.dailyRemaining === 'number' && match.dailyRemaining > 0) {
+            match.dailyRemaining -= 1;
+          }
+          match.lastUsedMs = now;
+        }
+      }
       if (pool) {
         void pool
           .query(
             `UPDATE openrouter_api_keys
              SET status = 'ACTIVE',
-                 daily_remaining = CASE WHEN daily_remaining IS NOT NULL AND daily_remaining > 0 THEN daily_remaining - 1 ELSE daily_remaining END,
-                 daily_used = CASE WHEN daily_used IS NOT NULL THEN daily_used + 1 ELSE daily_used END,
+                 daily_limit = COALESCE(daily_limit, CASE WHEN is_free_tier THEN 50 ELSE NULL END),
+                 daily_used = CASE
+                   WHEN last_used_at IS NULL OR DATE(last_used_at AT TIME ZONE 'UTC') < (NOW() AT TIME ZONE 'UTC')::date THEN 1
+                   ELSE COALESCE(daily_used, 0) + 1
+                 END,
+                 daily_remaining = CASE
+                   WHEN daily_remaining IS NOT NULL AND daily_remaining > 0 THEN daily_remaining - 1
+                   WHEN daily_remaining IS NULL AND is_free_tier THEN 49
+                   ELSE daily_remaining
+                 END,
                  cooldown_until = NULL,
                  last_used_at = NOW(),
                  updated_at = NOW()
@@ -1669,3 +2008,710 @@ export function isProviderAllowedUnderFreeMode(
   }
   return isFreeVariantSlug(m);
 }
+
+// ── Centralized Spending Controller, Token Cost Estimator & Usage Analytics ─
+
+interface SpendRollupSnapshot {
+  loadedAt: number;
+  dailyRequests: number;
+  dailyUsd: number;
+  monthlyUsd: number;
+  byFeatureToday: Record<string, { requests: number; usd: number }>;
+  byUserToday: Record<string, { requests: number; usd: number }>;
+}
+
+let cachedSpendRollup: SpendRollupSnapshot | null = null;
+const alertDedupeTimestamps = new Map<string, number>();
+
+export function invalidateSpendRollupCache(): void {
+  cachedSpendRollup = null;
+}
+
+export function estimateModelUsdCost(params: {
+  pricingJson?: Record<string, unknown> | null;
+  promptTokens: number;
+  completionTokens: number;
+  isFree?: boolean;
+}): number {
+  if (params.isFree) return 0;
+  const pj = params.pricingJson;
+  if (!pj || typeof pj !== 'object') return 0;
+  const toRate = (v: unknown): number => {
+    const n = typeof v === 'string' ? Number(v) : typeof v === 'number' ? v : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const promptRate = toRate(pj.prompt);
+  const completionRate = toRate(pj.completion);
+  const requestRate = toRate(pj.request);
+  const usd =
+    Math.max(0, params.promptTokens) * promptRate +
+    Math.max(0, params.completionTokens) * completionRate +
+    requestRate;
+  return Math.round(usd * 1_000_000) / 1_000_000;
+}
+
+async function emitBudgetAlert(
+  pool: Pool,
+  params: {
+    alertType: string;
+    severity: 'info' | 'warning' | 'critical';
+    feature?: string | null;
+    userId?: string | null;
+    modelId?: string | null;
+    message: string;
+    details?: Record<string, unknown>;
+  }
+): Promise<void> {
+  const dedupeKey = `${params.alertType}|${params.feature || ''}|${params.userId || ''}`;
+  const now = Date.now();
+  const prev = alertDedupeTimestamps.get(dedupeKey) ?? 0;
+  if (now - prev < 30 * 60_000) return;
+  alertDedupeTimestamps.set(dedupeKey, now);
+
+  await pool
+    .query(
+      `INSERT INTO ai_budget_alerts (alert_type, severity, feature, user_id, model_id, message, details)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+      [
+        params.alertType.slice(0, 60),
+        params.severity,
+        params.feature ? params.feature.slice(0, 40) : null,
+        params.userId ? params.userId.slice(0, 64) : null,
+        params.modelId ? params.modelId.slice(0, 140) : null,
+        params.message.slice(0, 300),
+        JSON.stringify(params.details || {}),
+      ]
+    )
+    .catch(() => {});
+}
+
+async function loadSpendRollup(pool: Pool, force = false): Promise<SpendRollupSnapshot> {
+  const now = Date.now();
+  if (!force && cachedSpendRollup && now - cachedSpendRollup.loadedAt < 4_500) {
+    return cachedSpendRollup;
+  }
+
+  const [globalRes, featRes, userRes] = await Promise.all([
+    pool
+      .query<{
+        daily_reqs: string;
+        daily_usd: string;
+        monthly_usd: string;
+      }>(
+        `SELECT
+           COALESCE(COUNT(*) FILTER (
+             WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+               AND status = 'ok' AND COALESCE(cached, false) = false
+           ), 0)::text AS daily_reqs,
+           COALESCE(SUM(estimated_cost_usd) FILTER (
+             WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+           ), 0)::text AS daily_usd,
+           COALESCE(SUM(estimated_cost_usd) FILTER (
+             WHERE created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+           ), 0)::text AS monthly_usd
+         FROM ai_usage`
+      )
+      .catch(() => ({ rows: [{ daily_reqs: '0', daily_usd: '0', monthly_usd: '0' }] })),
+    pool
+      .query<{ feature: string; reqs: string; usd: string }>(
+        `SELECT COALESCE(feature, 'chat') AS feature,
+                COUNT(*)::text AS reqs,
+                COALESCE(SUM(estimated_cost_usd), 0)::text AS usd
+         FROM ai_usage
+         WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+           AND status = 'ok' AND COALESCE(cached, false) = false
+         GROUP BY COALESCE(feature, 'chat')`
+      )
+      .catch(() => ({ rows: [] as Array<{ feature: string; reqs: string; usd: string }> })),
+    pool
+      .query<{ user_id: string; reqs: string; usd: string }>(
+        `SELECT user_id::text AS user_id,
+                COUNT(*)::text AS reqs,
+                COALESCE(SUM(estimated_cost_usd), 0)::text AS usd
+         FROM ai_usage
+         WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+           AND user_id IS NOT NULL
+           AND status = 'ok' AND COALESCE(cached, false) = false
+         GROUP BY user_id`
+      )
+      .catch(() => ({ rows: [] as Array<{ user_id: string; reqs: string; usd: string }> })),
+  ]);
+
+  const byFeatureToday: Record<string, { requests: number; usd: number }> = {};
+  for (const r of featRes.rows) {
+    byFeatureToday[r.feature] = {
+      requests: Number(r.reqs) || 0,
+      usd: Number(r.usd) || 0,
+    };
+  }
+  const byUserToday: Record<string, { requests: number; usd: number }> = {};
+  for (const r of userRes.rows) {
+    if (r.user_id) {
+      byUserToday[r.user_id] = {
+        requests: Number(r.reqs) || 0,
+        usd: Number(r.usd) || 0,
+      };
+    }
+  }
+
+  const g = globalRes.rows[0] || { daily_reqs: '0', daily_usd: '0', monthly_usd: '0' };
+  cachedSpendRollup = {
+    loadedAt: now,
+    dailyRequests: Number(g.daily_reqs) || 0,
+    dailyUsd: Number(g.daily_usd) || 0,
+    monthlyUsd: Number(g.monthly_usd) || 0,
+    byFeatureToday,
+    byUserToday,
+  };
+  return cachedSpendRollup;
+}
+
+export interface BudgetGateDecision {
+  allowed: boolean;
+  code:
+    | 'OK'
+    | 'FREE_ONLY_BLOCKED'
+    | 'PAID_FALLBACK_DISABLED'
+    | 'INPUT_TOKENS_EXCEEDED'
+    | 'GLOBAL_DAILY_REQ_CAP'
+    | 'GLOBAL_DAILY_USD_CAP'
+    | 'GLOBAL_MONTHLY_USD_CAP'
+    | 'FEATURE_DAILY_CAP'
+    | 'USER_DAILY_REQ_CAP'
+    | 'USER_DAILY_USD_CAP';
+  reason?: string;
+  config: AiControlConfig;
+}
+
+export async function evaluateAiBudgetGate(
+  pool: Pool,
+  params: {
+    feature: AiUsageFeature;
+    userId?: string | null;
+    modelId?: string | null;
+    isFreeRequest: boolean;
+    estimatedInputTokens?: number;
+  }
+): Promise<BudgetGateDecision> {
+  const cfg = await getAiControlConfig(pool);
+
+  if (!params.isFreeRequest) {
+    if (cfg.freeOnlyMode) {
+      await emitBudgetAlert(pool, {
+        alertType: 'paid_blocked',
+        severity: 'warning',
+        feature: params.feature,
+        userId: params.userId,
+        modelId: params.modelId,
+        message: `Blocked paid model ${params.modelId || '(unknown)'} because Free-Only Mode is active.`,
+      });
+      return {
+        allowed: false,
+        code: 'FREE_ONLY_BLOCKED',
+        reason: 'Free-Only mode strictly blocks paid model requests.',
+        config: cfg,
+      };
+    }
+    if (!cfg.allowPaidFallback) {
+      await emitBudgetAlert(pool, {
+        alertType: 'paid_blocked',
+        severity: 'warning',
+        feature: params.feature,
+        userId: params.userId,
+        modelId: params.modelId,
+        message: `Blocked paid model ${params.modelId || '(unknown)'} because Paid Fallback is disabled.`,
+      });
+      return {
+        allowed: false,
+        code: 'PAID_FALLBACK_DISABLED',
+        reason: 'Paid model usage requires admin Paid Fallback toggle to be enabled.',
+        config: cfg,
+      };
+    }
+  }
+
+  if (
+    params.estimatedInputTokens !== undefined &&
+    params.estimatedInputTokens > cfg.maxInputTokensPerRequest &&
+    params.feature !== 'document'
+  ) {
+    return {
+      allowed: false,
+      code: 'INPUT_TOKENS_EXCEEDED',
+      reason: `Input prompt (~${params.estimatedInputTokens} tokens) exceeds max input token limit (${cfg.maxInputTokensPerRequest}).`,
+      config: cfg,
+    };
+  }
+
+  const rollup = await loadSpendRollup(pool);
+  const warnRatio = Math.max(0.5, Math.min(0.99, (cfg.budgetAlertThresholdPct || 80) / 100));
+
+  if (cfg.globalDailyRequestCap > 0) {
+    if (rollup.dailyRequests >= cfg.globalDailyRequestCap) {
+      await emitBudgetAlert(pool, {
+        alertType: 'daily_req_cap',
+        severity: 'critical',
+        feature: params.feature,
+        message: `Global daily AI request cap reached (${rollup.dailyRequests}/${cfg.globalDailyRequestCap}).`,
+      });
+      return {
+        allowed: false,
+        code: 'GLOBAL_DAILY_REQ_CAP',
+        reason: `Global daily AI request limit reached (${cfg.globalDailyRequestCap}).`,
+        config: cfg,
+      };
+    }
+    if (rollup.dailyRequests >= Math.floor(cfg.globalDailyRequestCap * warnRatio)) {
+      void emitBudgetAlert(pool, {
+        alertType: 'near_budget',
+        severity: 'warning',
+        feature: params.feature,
+        message: `Daily AI request volume at ${Math.round((rollup.dailyRequests / cfg.globalDailyRequestCap) * 100)}% of cap (${rollup.dailyRequests}/${cfg.globalDailyRequestCap}).`,
+      });
+    }
+  }
+
+  const featCap = cfg.featureDailyRequestCaps?.[params.feature] ?? 0;
+  const featUsed = rollup.byFeatureToday[params.feature]?.requests ?? 0;
+  if (featCap > 0 && featUsed >= featCap) {
+    await emitBudgetAlert(pool, {
+      alertType: 'feature_cap',
+      severity: 'warning',
+      feature: params.feature,
+      message: `Daily limit reached for feature "${params.feature}" (${featUsed}/${featCap} requests).`,
+    });
+    return {
+      allowed: false,
+      code: 'FEATURE_DAILY_CAP',
+      reason: `Daily limit reached for ${params.feature} (${featCap}).`,
+      config: cfg,
+    };
+  }
+
+  if (params.userId) {
+    const userUsed = rollup.byUserToday[params.userId];
+    if (cfg.perUserDailyRequestCap > 0 && (userUsed?.requests ?? 0) >= cfg.perUserDailyRequestCap) {
+      await emitBudgetAlert(pool, {
+        alertType: 'user_daily_cap',
+        severity: 'warning',
+        feature: params.feature,
+        userId: params.userId,
+        message: `User ${params.userId.slice(0, 8)} reached daily AI request limit (${userUsed?.requests}/${cfg.perUserDailyRequestCap}).`,
+      });
+      return {
+        allowed: false,
+        code: 'USER_DAILY_REQ_CAP',
+        reason: `Per-user daily AI request cap reached (${cfg.perUserDailyRequestCap}).`,
+        config: cfg,
+      };
+    }
+    if (!params.isFreeRequest && cfg.perUserDailyBudgetUsd > 0 && (userUsed?.usd ?? 0) >= cfg.perUserDailyBudgetUsd) {
+      await emitBudgetAlert(pool, {
+        alertType: 'user_daily_cap',
+        severity: 'critical',
+        feature: params.feature,
+        userId: params.userId,
+        message: `User ${params.userId.slice(0, 8)} reached daily USD budget ($${userUsed?.usd.toFixed(4)}/$${cfg.perUserDailyBudgetUsd.toFixed(2)}).`,
+      });
+      return {
+        allowed: false,
+        code: 'USER_DAILY_USD_CAP',
+        reason: `Per-user daily USD spend limit reached ($${cfg.perUserDailyBudgetUsd.toFixed(2)}).`,
+        config: cfg,
+      };
+    }
+  }
+
+  if (!params.isFreeRequest) {
+    if (cfg.globalDailyBudgetUsd <= 0 || rollup.dailyUsd >= cfg.globalDailyBudgetUsd) {
+      await emitBudgetAlert(pool, {
+        alertType: 'daily_usd_cap',
+        severity: 'critical',
+        feature: params.feature,
+        modelId: params.modelId,
+        message: `Global daily USD spend limit reached ($${rollup.dailyUsd.toFixed(4)}/$${cfg.globalDailyBudgetUsd.toFixed(2)}).`,
+      });
+      return {
+        allowed: false,
+        code: 'GLOBAL_DAILY_USD_CAP',
+        reason: `Global daily USD spend cap reached ($${cfg.globalDailyBudgetUsd.toFixed(2)}).`,
+        config: cfg,
+      };
+    }
+    if (cfg.globalMonthlyBudgetUsd <= 0 || rollup.monthlyUsd >= cfg.globalMonthlyBudgetUsd) {
+      await emitBudgetAlert(pool, {
+        alertType: 'monthly_usd_cap',
+        severity: 'critical',
+        feature: params.feature,
+        modelId: params.modelId,
+        message: `Global monthly USD spend limit reached ($${rollup.monthlyUsd.toFixed(4)}/$${cfg.globalMonthlyBudgetUsd.toFixed(2)}).`,
+      });
+      return {
+        allowed: false,
+        code: 'GLOBAL_MONTHLY_USD_CAP',
+        reason: `Global monthly USD spend cap reached ($${cfg.globalMonthlyBudgetUsd.toFixed(2)}).`,
+        config: cfg,
+      };
+    }
+    if (rollup.dailyUsd >= cfg.globalDailyBudgetUsd * warnRatio) {
+      void emitBudgetAlert(pool, {
+        alertType: 'near_budget',
+        severity: 'warning',
+        feature: params.feature,
+        message: `Daily USD spend at ${Math.round((rollup.dailyUsd / cfg.globalDailyBudgetUsd) * 100)}% of budget ($${rollup.dailyUsd.toFixed(4)}/$${cfg.globalDailyBudgetUsd.toFixed(2)}).`,
+      });
+    }
+  }
+
+  return { allowed: true, code: 'OK', config: cfg };
+}
+
+export async function recordAiUsageTelemetry(
+  pool: Pool,
+  params: {
+    userId?: string | null;
+    providerId?: string | null;
+    modelId: string;
+    feature: AiUsageFeature;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens?: number;
+    estimatedCostUsd?: number;
+    isFree: boolean;
+    apiKey?: string | null;
+    status?: 'ok' | 'error' | 'blocked';
+    latencyMs?: number;
+    errorReason?: string | null;
+    cached?: boolean;
+  }
+): Promise<void> {
+  const isUuid = (val?: string | null) =>
+    Boolean(val && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val));
+  const promptTokens = Math.max(0, Math.round(params.promptTokens || 0));
+  const completionTokens = Math.max(0, Math.round(params.completionTokens || 0));
+  const totalTokens = Math.max(promptTokens + completionTokens, Math.round(params.totalTokens || 0));
+  const costUsd = params.isFree ? 0 : Math.max(0, Number(params.estimatedCostUsd || 0));
+  const keyHash = params.apiKey ? hashApiKey(params.apiKey) : null;
+  const keyLabel = params.apiKey ? maskApiKey(params.apiKey) : null;
+
+  invalidateSpendRollupCache();
+
+  await pool
+    .query(
+      `INSERT INTO ai_usage (
+         user_id, provider_id, model_id, prompt_tokens, completion_tokens, total_tokens,
+         feature, estimated_cost_usd, is_free, key_hash, key_label, status, latency_ms, error_reason, cached
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+      [
+        isUuid(params.userId) ? params.userId : null,
+        isUuid(params.providerId) ? params.providerId : null,
+        params.modelId.slice(0, 140),
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        params.feature,
+        costUsd,
+        params.isFree,
+        keyHash,
+        keyLabel,
+        params.status || 'ok',
+        Math.max(0, Math.round(params.latencyMs || 0)),
+        params.errorReason ? params.errorReason.slice(0, 300) : null,
+        Boolean(params.cached),
+      ]
+    )
+    .catch(() => {});
+}
+
+export async function acknowledgeBudgetAlerts(pool: Pool, alertIds?: string[]): Promise<number> {
+  const res =
+    alertIds && alertIds.length > 0
+      ? await pool
+          .query(`UPDATE ai_budget_alerts SET acknowledged = true WHERE id = ANY($1::uuid[])`, [alertIds])
+          .catch(() => ({ rowCount: 0 }))
+      : await pool
+          .query(`UPDATE ai_budget_alerts SET acknowledged = true WHERE acknowledged = false`)
+          .catch(() => ({ rowCount: 0 }));
+  return res.rowCount ?? 0;
+}
+
+export interface AiSpendAndUsageAnalytics {
+  generatedAt: string;
+  totals: {
+    todayRequests: number;
+    todayFailed: number;
+    todayCached: number;
+    todayPromptTokens: number;
+    todayCompletionTokens: number;
+    todayTotalTokens: number;
+    todayCostUsd: number;
+    todayFreeRequests: number;
+    todayPaidRequests: number;
+    monthlyRequests: number;
+    monthlyTotalTokens: number;
+    monthlyCostUsd: number;
+    allTimeRequests: number;
+    allTimeTotalTokens: number;
+    allTimeCostUsd: number;
+    cacheHitCount: number;
+    cacheTokensSaved: number;
+  };
+  budgets: {
+    freeOnlyMode: boolean;
+    allowPaidFallback: boolean;
+    dailyUsdLimit: number;
+    dailyUsdSpent: number;
+    dailyUsdRemaining: number;
+    monthlyUsdLimit: number;
+    monthlyUsdSpent: number;
+    monthlyUsdRemaining: number;
+    dailyRequestCap: number;
+    dailyRequestsUsed: number;
+    dailyRequestsRemaining: number | null;
+    perUserDailyRequestCap: number;
+    perUserDailyBudgetUsd: number;
+    maxInputTokensPerRequest: number;
+    maxOutputTokensDefault: number;
+  };
+  byModel: Array<{
+    modelId: string;
+    requests: number;
+    failed: number;
+    cached: number;
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+    costUsd: number;
+    freeRequests: number;
+    paidRequests: number;
+    avgLatencyMs: number;
+  }>;
+  byFeature: Array<{
+    feature: string;
+    requests: number;
+    todayRequests: number;
+    totalTokens: number;
+    costUsd: number;
+    failed: number;
+    cached: number;
+    dailyCap: number;
+  }>;
+  byUser: Array<{
+    userId: string;
+    displayName: string;
+    email: string | null;
+    requests: number;
+    todayRequests: number;
+    totalTokens: number;
+    costUsd: number;
+    todayCostUsd: number;
+  }>;
+  alerts: Array<{
+    id: string;
+    alertType: string;
+    severity: string;
+    feature: string | null;
+    userId: string | null;
+    modelId: string | null;
+    message: string;
+    acknowledged: boolean;
+    createdAt: string;
+  }>;
+  unacknowledgedAlerts: number;
+}
+
+export async function getAiSpendAndUsageAnalytics(pool: Pool): Promise<AiSpendAndUsageAnalytics> {
+  const [cfg, summaryRes, modelRes, featRes, userRes, cacheRes, alertsRes] = await Promise.all([
+    getAiControlConfig(pool),
+    pool
+      .query<Record<string, unknown>>(
+        `SELECT
+           COALESCE(COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS today_reqs,
+           COALESCE(COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND status = 'error'), 0) AS today_failed,
+           COALESCE(COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND COALESCE(cached, false) = true), 0) AS today_cached,
+           COALESCE(SUM(prompt_tokens) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS today_prompt_tokens,
+           COALESCE(SUM(completion_tokens) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS today_completion_tokens,
+           COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS today_total_tokens,
+           COALESCE(SUM(estimated_cost_usd) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS today_cost_usd,
+           COALESCE(COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND COALESCE(is_free, true) = true), 0) AS today_free_reqs,
+           COALESCE(COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AND COALESCE(is_free, true) = false), 0) AS today_paid_reqs,
+           COALESCE(COUNT(*) FILTER (WHERE created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS monthly_reqs,
+           COALESCE(SUM(total_tokens) FILTER (WHERE created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS monthly_tokens,
+           COALESCE(SUM(estimated_cost_usd) FILTER (WHERE created_at >= date_trunc('month', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS monthly_cost_usd,
+           COALESCE(COUNT(*), 0) AS all_reqs,
+           COALESCE(SUM(total_tokens), 0) AS all_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS all_cost_usd
+         FROM ai_usage`
+      )
+      .catch(() => ({ rows: [{} as Record<string, unknown>] })),
+    pool
+      .query<Record<string, unknown>>(
+        `SELECT
+           model_id,
+           COUNT(*) AS requests,
+           COUNT(*) FILTER (WHERE status = 'error') AS failed,
+           COUNT(*) FILTER (WHERE COALESCE(cached, false) = true) AS cached,
+           COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+           COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+           COALESCE(SUM(total_tokens), 0) AS total_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) FILTER (WHERE COALESCE(is_free, true) = true) AS free_reqs,
+           COUNT(*) FILTER (WHERE COALESCE(is_free, true) = false) AS paid_reqs,
+           COALESCE(AVG(latency_ms) FILTER (WHERE latency_ms > 0), 0) AS avg_latency_ms
+         FROM ai_usage
+         WHERE created_at >= NOW() - INTERVAL '30 days'
+         GROUP BY model_id
+         ORDER BY requests DESC, total_tokens DESC
+         LIMIT 25`
+      )
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+    pool
+      .query<Record<string, unknown>>(
+        `SELECT
+           COALESCE(feature, 'chat') AS feature,
+           COUNT(*) AS requests,
+           COUNT(*) FILTER (WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today_reqs,
+           COALESCE(SUM(total_tokens), 0) AS total_tokens,
+           COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd,
+           COUNT(*) FILTER (WHERE status = 'error') AS failed,
+           COUNT(*) FILTER (WHERE COALESCE(cached, false) = true) AS cached
+         FROM ai_usage
+         WHERE created_at >= NOW() - INTERVAL '30 days'
+         GROUP BY COALESCE(feature, 'chat')
+         ORDER BY requests DESC`
+      )
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+    pool
+      .query<Record<string, unknown>>(
+        `SELECT
+           a.user_id::text AS user_id,
+           COALESCE(NULLIF(u.full_name, ''), NULLIF(u.phone, ''), NULLIF(u.email, ''), a.user_id::text) AS display_name,
+           u.email,
+           COUNT(*) AS requests,
+           COUNT(*) FILTER (WHERE a.created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS today_reqs,
+           COALESCE(SUM(a.total_tokens), 0) AS total_tokens,
+           COALESCE(SUM(a.estimated_cost_usd), 0) AS cost_usd,
+           COALESCE(SUM(a.estimated_cost_usd) FILTER (WHERE a.created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), 0) AS today_cost_usd
+         FROM ai_usage a
+         LEFT JOIN users u ON u.id = a.user_id
+         WHERE a.user_id IS NOT NULL AND a.created_at >= NOW() - INTERVAL '30 days'
+         GROUP BY a.user_id, u.full_name, u.phone, u.email
+         ORDER BY requests DESC, total_tokens DESC
+         LIMIT 20`
+      )
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+    pool
+      .query<Record<string, unknown>>(
+        `SELECT COALESCE(SUM(hit_count), 0) AS hits, COALESCE(SUM(hit_count * tokens_saved), 0) AS saved
+         FROM ai_response_cache`
+      )
+      .catch(() => ({ rows: [{ hits: 0, saved: 0 }] })),
+    pool
+      .query<Record<string, unknown>>(
+        `SELECT id::text AS id, alert_type, severity, feature, user_id, model_id, message, acknowledged, created_at
+         FROM ai_budget_alerts
+         ORDER BY created_at DESC
+         LIMIT 30`
+      )
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+  ]);
+
+  const s = summaryRes.rows[0] || {};
+  const todayReqs = Number(s.today_reqs || 0);
+  const todayCostUsd = Number(s.today_cost_usd || 0);
+  const monthlyCostUsd = Number(s.monthly_cost_usd || 0);
+  const cRow = cacheRes.rows[0] || {};
+
+  const alerts = alertsRes.rows.map((r) => ({
+    id: String(r.id),
+    alertType: String(r.alert_type || ''),
+    severity: String(r.severity || 'warning'),
+    feature: r.feature ? String(r.feature) : null,
+    userId: r.user_id ? String(r.user_id) : null,
+    modelId: r.model_id ? String(r.model_id) : null,
+    message: String(r.message || ''),
+    acknowledged: Boolean(r.acknowledged),
+    createdAt: r.created_at ? new Date(String(r.created_at)).toISOString() : new Date().toISOString(),
+  }));
+
+  return {
+    generatedAt: new Date().toISOString(),
+    totals: {
+      todayRequests: todayReqs,
+      todayFailed: Number(s.today_failed || 0),
+      todayCached: Number(s.today_cached || 0),
+      todayPromptTokens: Number(s.today_prompt_tokens || 0),
+      todayCompletionTokens: Number(s.today_completion_tokens || 0),
+      todayTotalTokens: Number(s.today_total_tokens || 0),
+      todayCostUsd,
+      todayFreeRequests: Number(s.today_free_reqs || 0),
+      todayPaidRequests: Number(s.today_paid_reqs || 0),
+      monthlyRequests: Number(s.monthly_reqs || 0),
+      monthlyTotalTokens: Number(s.monthly_tokens || 0),
+      monthlyCostUsd,
+      allTimeRequests: Number(s.all_reqs || 0),
+      allTimeTotalTokens: Number(s.all_tokens || 0),
+      allTimeCostUsd: Number(s.all_cost_usd || 0),
+      cacheHitCount: Number(cRow.hits || 0),
+      cacheTokensSaved: Number(cRow.saved || 0),
+    },
+    budgets: {
+      freeOnlyMode: cfg.freeOnlyMode,
+      allowPaidFallback: cfg.allowPaidFallback,
+      dailyUsdLimit: cfg.globalDailyBudgetUsd,
+      dailyUsdSpent: todayCostUsd,
+      dailyUsdRemaining: Math.max(0, cfg.globalDailyBudgetUsd - todayCostUsd),
+      monthlyUsdLimit: cfg.globalMonthlyBudgetUsd,
+      monthlyUsdSpent: monthlyCostUsd,
+      monthlyUsdRemaining: Math.max(0, cfg.globalMonthlyBudgetUsd - monthlyCostUsd),
+      dailyRequestCap: cfg.globalDailyRequestCap,
+      dailyRequestsUsed: todayReqs,
+      dailyRequestsRemaining:
+        cfg.globalDailyRequestCap > 0 ? Math.max(0, cfg.globalDailyRequestCap - todayReqs) : null,
+      perUserDailyRequestCap: cfg.perUserDailyRequestCap,
+      perUserDailyBudgetUsd: cfg.perUserDailyBudgetUsd,
+      maxInputTokensPerRequest: cfg.maxInputTokensPerRequest,
+      maxOutputTokensDefault: cfg.maxOutputTokensDefault,
+    },
+    byModel: modelRes.rows.map((r) => ({
+      modelId: String(r.model_id || ''),
+      requests: Number(r.requests || 0),
+      failed: Number(r.failed || 0),
+      cached: Number(r.cached || 0),
+      promptTokens: Number(r.prompt_tokens || 0),
+      completionTokens: Number(r.completion_tokens || 0),
+      totalTokens: Number(r.total_tokens || 0),
+      costUsd: Number(r.cost_usd || 0),
+      freeRequests: Number(r.free_reqs || 0),
+      paidRequests: Number(r.paid_reqs || 0),
+      avgLatencyMs: Math.round(Number(r.avg_latency_ms || 0)),
+    })),
+    byFeature: featRes.rows.map((r) => {
+      const f = String(r.feature || 'chat') as AiUsageFeature;
+      return {
+        feature: f,
+        requests: Number(r.requests || 0),
+        todayRequests: Number(r.today_reqs || 0),
+        totalTokens: Number(r.total_tokens || 0),
+        costUsd: Number(r.cost_usd || 0),
+        failed: Number(r.failed || 0),
+        cached: Number(r.cached || 0),
+        dailyCap: cfg.featureDailyRequestCaps?.[f] ?? 0,
+      };
+    }),
+    byUser: userRes.rows.map((r) => ({
+      userId: String(r.user_id),
+      displayName: String(r.display_name || r.user_id),
+      email: r.email ? String(r.email) : null,
+      requests: Number(r.requests || 0),
+      todayRequests: Number(r.today_reqs || 0),
+      totalTokens: Number(r.total_tokens || 0),
+      costUsd: Number(r.cost_usd || 0),
+      todayCostUsd: Number(r.today_cost_usd || 0),
+    })),
+    alerts,
+    unacknowledgedAlerts: alerts.filter((a) => !a.acknowledged).length,
+  };
+}
+

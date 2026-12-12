@@ -471,6 +471,14 @@ export async function listContactProfiles(pool: Pool, limit = 80): Promise<Conta
   return res.rows.map(mapProfileRow);
 }
 
+function arraysEqualIgnoreCase(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].toLowerCase() !== b[i].toLowerCase()) return false;
+  }
+  return true;
+}
+
 export async function upsertContactMemory(
   pool: Pool,
   params: {
@@ -515,21 +523,61 @@ export async function upsertContactMemory(
       ? sanitizeShortText(params.maskedEmotionNote, 180) || null
       : (existing?.maskedEmotionNote ?? null);
 
-  let nextHistory = [...(existing?.moodHistory ?? [])];
-  if (params.dayMood || params.emotionalState) {
-    nextHistory.unshift({
-      mood: nextMood,
-      emotionalState: nextEmotionalState || nextMood,
-      masked: Boolean(nextMasked),
-      at: new Date().toISOString(),
-    });
-    nextHistory = nextHistory.slice(0, 10);
-  }
-
   const nextDisplayName = sanitizeShortText(params.displayName, 80) || existing?.displayName || null;
   const nextRelVibe = sanitizeShortText(params.relationshipVibe, 120) || existing?.relationshipVibe || null;
   const nextPersNotes = sanitizeShortText(params.personalityNotes, 300) || existing?.personalityNotes || null;
   const nextCount = (existing?.interactionsCount ?? 0) + (params.incrementInteractions === false ? 0 : 1);
+
+  const profileFieldsUnchanged =
+    Boolean(existing) &&
+    existing!.displayName === nextDisplayName &&
+    existing!.dayMood === nextMood &&
+    existing!.emotionalState === nextEmotionalState &&
+    existing!.maskedEmotionDetected === nextMasked &&
+    existing!.maskedEmotionNote === nextMaskedNote &&
+    existing!.relationshipVibe === nextRelVibe &&
+    existing!.personalityNotes === nextPersNotes &&
+    arraysEqualIgnoreCase(existing!.likes, mergedLikes) &&
+    arraysEqualIgnoreCase(existing!.dislikes, mergedDislikes) &&
+    arraysEqualIgnoreCase(existing!.facts, mergedFacts);
+
+  if (profileFieldsUnchanged && params.incrementInteractions === false) {
+    return existing;
+  }
+
+  let nextHistory = [...(existing?.moodHistory ?? [])];
+  if (params.dayMood || params.emotionalState) {
+    const latest = nextHistory[0];
+    const recentSame =
+      latest &&
+      latest.mood === nextMood &&
+      latest.emotionalState === (nextEmotionalState || nextMood) &&
+      latest.masked === Boolean(nextMasked) &&
+      Date.now() - Date.parse(latest.at) < 10 * 60_000;
+    if (!recentSame) {
+      nextHistory.unshift({
+        mood: nextMood,
+        emotionalState: nextEmotionalState || nextMood,
+        masked: Boolean(nextMasked),
+        at: new Date().toISOString(),
+      });
+      nextHistory = nextHistory.slice(0, 10);
+    }
+  }
+
+  // Fast interaction-only bump if profile attributes did not change
+  if (profileFieldsUnchanged && existing) {
+    const bumpRes = await pool
+      .query<Record<string, unknown>>(
+        `UPDATE bot_contact_profiles
+         SET interactions_count = $1, updated_at = NOW()
+         WHERE id = $2
+         RETURNING *`,
+        [nextCount, existing.id]
+      )
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+    return bumpRes.rows[0] ? mapProfileRow(bumpRes.rows[0]) : existing;
+  }
 
   const res = await pool
     .query<Record<string, unknown>>(
@@ -586,6 +634,138 @@ export async function upsertContactMemory(
     .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
 
   return res.rows[0] ? mapProfileRow(res.rows[0]) : null;
+}
+
+export interface IncrementalPersonalityPatch {
+  botName?: string;
+  personaPreset?: string | null;
+  systemPrompt?: string;
+  tone?: string;
+  language?: string | null;
+  responseLength?: string | null;
+  welcomeMessage?: string | null;
+  signature?: string | null;
+  commandPrefix?: string | null;
+  enableWebSearch?: boolean;
+  enableUrlDownload?: boolean;
+  enableGroupReplies?: boolean;
+  autoReplyEnabled?: boolean;
+  emergencyStop?: boolean;
+  maxHistoryMessages?: number;
+  modelId?: string | null;
+  personalityStudio?: Record<string, unknown>;
+}
+
+/**
+ * Updates bot personality in Neon incrementally with strict deep change detection.
+ * Returns { changed: false, skipped: true } with zero DB writes and zero AI calls if unchanged.
+ */
+export async function updatePersonalityProfileIncremental(
+  pool: Pool,
+  userId: string,
+  patch: IncrementalPersonalityPatch
+): Promise<{
+  ok: boolean;
+  changed: boolean;
+  skipped: boolean;
+  updatedFields: string[];
+}> {
+  const existingRes = await pool
+    .query<Record<string, unknown>>(`SELECT * FROM bot_personalities WHERE user_id = $1 LIMIT 1`, [userId])
+    .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+
+  const row = existingRes.rows[0];
+  if (!row) {
+    const studioJson = patch.personalityStudio ? JSON.stringify(patch.personalityStudio) : '{}';
+    await pool.query(
+      `INSERT INTO bot_personalities (
+         id, user_id, bot_name, persona_preset, system_prompt, tone, language, response_length,
+         welcome_message, signature, command_prefix, enable_web_search, enable_url_download,
+         enable_group_replies, auto_reply_enabled, emergency_stop, max_history_messages, model_id,
+         personality_studio, updated_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb,NOW())`,
+      [
+        crypto.randomUUID(),
+        userId,
+        sanitizeShortText(patch.botName, 80) || 'Ultimate Bot',
+        patch.personaPreset ?? 'smart_assistant',
+        (patch.systemPrompt || 'You are a smart, warm WhatsApp AI assistant.').slice(0, 4000),
+        sanitizeShortText(patch.tone, 80) || 'friendly',
+        sanitizeShortText(patch.language, 40) || 'auto',
+        sanitizeShortText(patch.responseLength, 32) || 'balanced',
+        sanitizeShortText(patch.welcomeMessage, 500) || '',
+        sanitizeShortText(patch.signature, 200) || '',
+        sanitizeShortText(patch.commandPrefix, 8) || '!',
+        patch.enableWebSearch ?? true,
+        patch.enableUrlDownload ?? true,
+        patch.enableGroupReplies ?? false,
+        patch.autoReplyEnabled ?? true,
+        patch.emergencyStop ?? false,
+        Math.max(4, Math.min(32, Math.round(patch.maxHistoryMessages ?? 16))),
+        patch.modelId ?? null,
+        studioJson,
+      ]
+    );
+    return { ok: true, changed: true, skipped: false, updatedFields: Object.keys(patch) };
+  }
+
+  const updatedFields: string[] = [];
+  const sets: string[] = [];
+  const values: unknown[] = [];
+
+  const pushIfChanged = (col: string, nextVal: unknown, curVal: unknown, fieldName: string, isJson = false) => {
+    if (nextVal === undefined) return;
+    const same = isJson
+      ? JSON.stringify(nextVal ?? null) === JSON.stringify(curVal ?? null)
+      : nextVal === curVal;
+    if (same) return;
+    updatedFields.push(fieldName);
+    values.push(isJson ? JSON.stringify(nextVal) : nextVal);
+    sets.push(`${col} = $${values.length}${isJson ? '::jsonb' : ''}`);
+  };
+
+  if (patch.botName !== undefined) pushIfChanged('bot_name', sanitizeShortText(patch.botName, 80) || row.bot_name, row.bot_name, 'botName');
+  if (patch.personaPreset !== undefined) pushIfChanged('persona_preset', patch.personaPreset, row.persona_preset, 'personaPreset');
+  if (patch.systemPrompt !== undefined) pushIfChanged('system_prompt', String(patch.systemPrompt).trim().slice(0, 4000), row.system_prompt, 'systemPrompt');
+  if (patch.tone !== undefined) pushIfChanged('tone', sanitizeShortText(patch.tone, 80), row.tone, 'tone');
+  if (patch.language !== undefined) pushIfChanged('language', patch.language, row.language, 'language');
+  if (patch.responseLength !== undefined) pushIfChanged('response_length', patch.responseLength, row.response_length, 'responseLength');
+  if (patch.welcomeMessage !== undefined) pushIfChanged('welcome_message', patch.welcomeMessage, row.welcome_message, 'welcomeMessage');
+  if (patch.signature !== undefined) pushIfChanged('signature', patch.signature, row.signature, 'signature');
+  if (patch.commandPrefix !== undefined) pushIfChanged('command_prefix', patch.commandPrefix, row.command_prefix, 'commandPrefix');
+  if (patch.enableWebSearch !== undefined) pushIfChanged('enable_web_search', Boolean(patch.enableWebSearch), Boolean(row.enable_web_search), 'enableWebSearch');
+  if (patch.enableUrlDownload !== undefined) pushIfChanged('enable_url_download', Boolean(patch.enableUrlDownload), Boolean(row.enable_url_download), 'enableUrlDownload');
+  if (patch.enableGroupReplies !== undefined) pushIfChanged('enable_group_replies', Boolean(patch.enableGroupReplies), Boolean(row.enable_group_replies), 'enableGroupReplies');
+  if (patch.autoReplyEnabled !== undefined) pushIfChanged('auto_reply_enabled', Boolean(patch.autoReplyEnabled), Boolean(row.auto_reply_enabled), 'autoReplyEnabled');
+  if (patch.emergencyStop !== undefined) pushIfChanged('emergency_stop', Boolean(patch.emergencyStop), Boolean(row.emergency_stop), 'emergencyStop');
+  if (patch.maxHistoryMessages !== undefined) {
+    const clamped = Math.max(4, Math.min(32, Math.round(patch.maxHistoryMessages)));
+    pushIfChanged('max_history_messages', clamped, Number(row.max_history_messages), 'maxHistoryMessages');
+  }
+  if (patch.modelId !== undefined) pushIfChanged('model_id', patch.modelId, row.model_id, 'modelId');
+
+  if (patch.personalityStudio && typeof patch.personalityStudio === 'object') {
+    const existingStudio =
+      row.personality_studio && typeof row.personality_studio === 'object' && !Array.isArray(row.personality_studio)
+        ? (row.personality_studio as Record<string, unknown>)
+        : {};
+    const mergedStudio = { ...existingStudio, ...patch.personalityStudio };
+    pushIfChanged('personality_studio', mergedStudio, existingStudio, 'personalityStudio', true);
+  }
+
+  if (sets.length === 0) {
+    return { ok: true, changed: false, skipped: true, updatedFields: [] };
+  }
+
+  sets.push('updated_at = NOW()');
+  values.push(userId);
+  await pool.query(
+    `UPDATE bot_personalities SET ${sets.join(', ')} WHERE user_id = $${values.length}`,
+    values
+  );
+
+  return { ok: true, changed: true, skipped: false, updatedFields };
 }
 
 export async function updateContactAdminOverrides(

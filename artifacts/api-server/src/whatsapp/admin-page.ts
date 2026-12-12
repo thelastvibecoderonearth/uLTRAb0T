@@ -55,7 +55,7 @@ export const appIconSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
   <circle cx="314" cy="246" r="15" fill="#080b0f"/>
 </svg>`;
 
-export const serviceWorkerScript = `const CACHE_NAME = "ultimate-bot-shell-v4";
+export const serviceWorkerScript = `const CACHE_NAME = "ultimate-bot-shell-v5";
 const STATIC_ASSETS = [
   "/manifest.webmanifest",
   "/pwa-192x192.png",
@@ -223,10 +223,17 @@ const sharedStyles = `  <style>
     }
 
     *, *::before, *::after { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    html, body { margin: 0; padding: 0; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow-x: clip;
+      -webkit-text-size-adjust: 100%;
+    }
     html { scroll-behavior: smooth; }
     body {
       min-height: 100vh;
+      min-height: 100dvh;
+      overscroll-behavior-y: contain;
       background:
         radial-gradient(920px 360px at 50% -10%, rgba(16, 185, 129, 0.08), transparent 65%),
         var(--bg);
@@ -484,7 +491,9 @@ const sharedStyles = `  <style>
     .modal-card {
       width: min(100%, 540px);
       max-height: 88vh;
+      max-height: 88dvh;
       overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
       padding: 22px;
       border: 1px solid var(--border-strong);
       border-radius: 16px;
@@ -519,11 +528,12 @@ const sharedStyles = `  <style>
     /* Login Shell */
     .auth-shell {
       min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: max(20px, env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom));
+      padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
     }
     .auth-frame {
       width: min(100%, 480px);
@@ -555,7 +565,9 @@ const sharedStyles = `  <style>
     .app-shell {
       display: flex;
       min-height: 100vh;
+      min-height: 100dvh;
       width: 100%;
+      overflow-x: clip;
     }
     .sidebar {
       display: none;
@@ -569,6 +581,7 @@ const sharedStyles = `  <style>
       position: sticky;
       top: 0;
       height: 100vh;
+      height: 100dvh;
     }
     .sidebar-brand {
       padding: 4px 10px 18px;
@@ -634,6 +647,7 @@ const sharedStyles = `  <style>
       min-width: 0;
       display: flex;
       flex-direction: column;
+      overflow-x: clip;
     }
     .topbar {
       position: sticky;
@@ -642,11 +656,11 @@ const sharedStyles = `  <style>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 12px;
       min-height: 58px;
-      padding: max(8px, env(safe-area-inset-top)) 20px 8px;
+      padding: max(8px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 8px max(16px, env(safe-area-inset-left));
       border-bottom: 1px solid var(--border);
-      background: rgba(8, 11, 15, 0.86);
+      background: rgba(8, 11, 15, 0.90);
       backdrop-filter: blur(12px);
     }
     .topbar-left {
@@ -837,16 +851,17 @@ const sharedStyles = `  <style>
     }
     .kv-row {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 6px 12px;
       font-size: 13.5px;
       padding: 6px 0;
       border-bottom: 1px solid var(--border);
     }
     .kv-row:last-child { border-bottom: 0; }
     .kv-key { color: var(--text-muted); }
-    .kv-val { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
+    .kv-val { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
 
     /* Capabilities Grid */
     .cap-grid {
@@ -894,6 +909,8 @@ const sharedStyles = `  <style>
     .table-wrap {
       width: 100%;
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
       border: 1px solid var(--border);
       border-radius: 12px;
       background: var(--surface-inset);
@@ -969,7 +986,7 @@ const sharedStyles = `  <style>
     .code-wrap {
       display: none;
       margin-top: 16px;
-      padding: 18px 16px;
+      padding: 18px 14px;
       border: 1px solid rgba(16, 185, 129, 0.35);
       border-radius: 12px;
       background: var(--surface-inset);
@@ -978,9 +995,11 @@ const sharedStyles = `  <style>
     .code-wrap.visible { display: block; }
     .code-digits {
       color: #34d399;
-      font: 700 28px/1.2 var(--font-mono);
+      font: 700 clamp(22px, 7vw, 30px)/1.25 var(--font-mono);
       font-variant-numeric: tabular-nums;
-      letter-spacing: 0.22em;
+      letter-spacing: clamp(0.08em, 1.8vw, 0.2em);
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .qr-box {
       display: none;
@@ -1308,14 +1327,17 @@ const sharedStyles = `  <style>
       position: relative;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
+      min-width: 48px;
+      min-height: 44px;
       flex: none;
       cursor: pointer;
     }
     .switch-control input {
       position: absolute;
       opacity: 0;
-      width: 44px;
-      height: 24px;
+      width: 48px;
+      height: 44px;
       margin: 0;
       cursor: pointer;
     }
@@ -1439,24 +1461,26 @@ const sharedStyles = `  <style>
       display: flex;
       align-items: stretch;
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scroll-snap-type: x proximity;
       scrollbar-width: none;
       gap: 2px;
-      height: calc(58px + env(safe-area-inset-bottom));
-      padding: 4px 6px env(safe-area-inset-bottom);
-      background: rgba(8, 11, 15, 0.94);
+      height: calc(60px + env(safe-area-inset-bottom));
+      padding: 4px max(6px, env(safe-area-inset-left)) env(safe-area-inset-bottom) max(6px, env(safe-area-inset-right));
+      background: rgba(8, 11, 15, 0.96);
       backdrop-filter: blur(12px);
       border-top: 1px solid var(--border);
     }
     .bottom-nav::-webkit-scrollbar { display: none; }
     .bottom-tab {
-      flex: 1 0 64px;
+      flex: 1 0 68px;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
       gap: 3px;
-      min-height: 46px;
-      padding: 2px 4px;
+      min-height: 48px;
+      padding: 2px 6px;
       border: 0;
       border-radius: 8px;
       background: transparent;
@@ -1464,11 +1488,12 @@ const sharedStyles = `  <style>
       font-size: 11px;
       font-weight: 600;
       white-space: nowrap;
+      scroll-snap-align: center;
     }
     .bottom-tab svg { width: 19px; height: 19px; flex: none; }
     .bottom-tab.active {
       color: #34d399;
-      background: rgba(16, 185, 129, 0.08);
+      background: rgba(16, 185, 129, 0.10);
     }
 
     .skeleton-row {
@@ -1529,6 +1554,19 @@ const sharedStyles = `  <style>
     }
 
     @media (max-width: 959px) {
+      input, select, textarea, .table-search { font-size: 16px; }
+      .btn-sm { min-height: 44px; padding: 0 14px; }
+      .segmented {
+        display: flex;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        max-width: 100%;
+      }
+      .segmented::-webkit-scrollbar { display: none; }
+      .segmented button { min-height: 44px; flex-shrink: 0; }
+      .table-search { width: 100%; min-height: 44px; }
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .kpi-cell:nth-child(odd) { border-left: 0; }
       .kpi-cell:nth-child(n+3) { border-top: 1px solid var(--border); }
@@ -1538,14 +1576,45 @@ const sharedStyles = `  <style>
       .provider-cards, .bulk-grid, .cmd-list, .form-grid, .switch-grid { grid-template-columns: 1fr; }
       .field.full { grid-column: auto; }
       .kbd-hint { display: none; }
+      .toast-stack { bottom: calc(74px + env(safe-area-inset-bottom)); }
+    }
+
+    @media (max-width: 640px) {
+      .modal-backdrop {
+        align-items: end;
+        justify-items: stretch;
+        padding: 0;
+      }
+      .modal-card, .cmdk-card {
+        width: 100%;
+        max-height: 88dvh;
+        border-radius: 18px 18px 0 0;
+        border-bottom: 0;
+        padding-bottom: calc(20px + env(safe-area-inset-bottom));
+      }
     }
 
     @media (max-width: 540px) {
       .kpi-grid { grid-template-columns: 1fr; }
       .kpi-cell + .kpi-cell { border-left: 0; border-top: 1px solid var(--border); }
       .cap-grid { grid-template-columns: 1fr; }
-      .topbar { padding: max(6px, env(safe-area-inset-top)) 14px 6px; }
-      .panel { padding: 16px; }
+      .topbar { padding: max(8px, env(safe-area-inset-top)) 12px 8px; gap: 8px; }
+      .brand { font-size: 14.5px; gap: 8px; }
+      .viewport { padding: 14px 12px calc(84px + env(safe-area-inset-bottom)); }
+      .panel { padding: 15px 14px; }
+      .view-header { gap: 12px; padding-bottom: 14px; margin-bottom: 16px; }
+    }
+
+    @media (max-width: 420px) {
+      .topbar-right { gap: 6px; }
+      .topbar .btn-sm { padding: 0 10px; font-size: 12.5px; }
+      #ws-status-pill { font-size: 11px; }
+      .view-actions { width: 100%; }
+      .view-actions > button { flex: 1 1 auto; }
+      .actions > button { flex: 1 1 auto; }
+      .input-row { flex-direction: column; }
+      .input-row button { width: 100%; }
+      .provider-card-actions > button { flex: 1 1 calc(50% - 6px); }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -1729,7 +1798,7 @@ const sharedPwaScript = `    const $ = (id) => document.getElementById(id);
     async function clearAuthShellCache() {
       try {
         if ("caches" in window) {
-          const cache = await caches.open("ultimate-bot-shell-v4");
+          const cache = await caches.open("ultimate-bot-shell-v5");
           await cache.delete("/");
         }
         if ("serviceWorker" in navigator && navigator.serviceWorker.controller) {
@@ -2306,8 +2375,8 @@ ${sharedStyles}
               <div class="form-grid">
                 <div class="field">
                   <label for="wa-phone">Admin WhatsApp Number</label>
-                  <input id="wa-phone" name="phoneNumber" type="tel" inputmode="tel" autocomplete="tel" value="0746100508" required>
-                  <p class="field-doc">Numbers starting with <code>0</code> (like <code>0746...</code>) automatically format to <code>254...</code>.</p>
+                  <input id="wa-phone" name="phoneNumber" type="tel" inputmode="tel" autocomplete="tel" placeholder="e.g. 0712345678 or 254712345678" required>
+                  <p class="field-doc">Numbers starting with <code>0</code> automatically format to <code>254...</code>. Include country code for non-KE lines.</p>
                 </div>
                 <div class="field">
                   <label for="wa-method">How to Connect</label>
@@ -2452,6 +2521,20 @@ ${sharedStyles}
               </div>
               <div class="switch-card">
                 <div class="switch-copy">
+                  <div class="switch-title"><span>Text-Only Mode (Block Photos, Audio, Video &amp; Image Gen)</span><span id="ctrl-text-only-badge" class="switch-state on">ON</span></div>
+                  <div class="switch-desc">Blocks non-text media AI processing (images, voice notes, stickers, video, TTS, .img/.edit) so 100% of free daily credits serve text replies.</div>
+                </div>
+                <label class="switch-control" aria-label="Text-Only Mode"><input id="ctrl-text-only" type="checkbox" checked><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>Single-Model Lock (Force Only Chosen Model App-Wide)</span><span id="ctrl-single-model-lock-badge" class="switch-state">OFF</span></div>
+                  <div class="switch-desc">Locks the entire app to only the chosen App-Wide Active Model below, failing over across keys instead of switching models.</div>
+                </div>
+                <label class="switch-control" aria-label="Single-Model Lock"><input id="ctrl-single-model-lock" type="checkbox"><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
                   <div class="switch-title"><span>Automatic Task AI Selection</span><span id="ctrl-auto-select-badge" class="switch-state on">ON</span></div>
                   <div class="switch-desc">Automatically detects each message task and ranks verified free models with instant failover.</div>
                 </div>
@@ -2463,6 +2546,27 @@ ${sharedStyles}
                   <div class="switch-desc">Include OpenRouter's free router in fallback pools when direct models are rate-limited.</div>
                 </div>
                 <label class="switch-control" aria-label="Allow openrouter/free"><input id="ctrl-free-router" type="checkbox" checked><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>Allow Paid Fallback (Requires Free-Only OFF)</span><span id="ctrl-allow-paid-fallback-badge" class="switch-state">OFF</span></div>
+                  <div class="switch-desc">Double-lock safety gate: paid OpenRouter/Gemini fallback stays blocked even if Free-Only is OFF unless explicitly enabled here.</div>
+                </div>
+                <label class="switch-control" aria-label="Allow Paid Fallback"><input id="ctrl-allow-paid-fallback" type="checkbox"><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>Response Caching (Save Tokens &amp; Credits)</span><span id="ctrl-response-cache-badge" class="switch-state on">ON</span></div>
+                  <div class="switch-desc">Reuses verified Neon/memory TTL answers for identical translations and static FAQ queries with 0 extra API calls.</div>
+                </div>
+                <label class="switch-control" aria-label="Response Cache Enabled"><input id="ctrl-response-cache" type="checkbox" checked><span class="switch-track"></span></label>
+              </div>
+              <div class="switch-card">
+                <div class="switch-copy">
+                  <div class="switch-title"><span>Auto Conversation Summarizer</span><span id="ctrl-auto-summarize-badge" class="switch-state on">ON</span></div>
+                  <div class="switch-desc">Compresses long chats into rolling memory snapshots so prompts stay fast, accurate, and low-token.</div>
+                </div>
+                <label class="switch-control" aria-label="Auto Summarize Enabled"><input id="ctrl-auto-summarize" type="checkbox" checked><span class="switch-track"></span></label>
               </div>
             </div>
 
@@ -2488,10 +2592,42 @@ ${sharedStyles}
                 </select>
               </div>
               <div class="field full">
-                <label for="ctrl-preferred-model">Admin Preferred Chat Model (Ranked First Before Failover)</label>
+                <label for="ctrl-preferred-model">App-Wide Active Model (Single Model or Auto)</label>
                 <select id="ctrl-preferred-model">
                   <option value="">Auto Rank by Health, Latency &amp; Task Fit</option>
                 </select>
+              </div>
+              <div class="field">
+                <label for="ctrl-daily-usd">Global Daily USD Spend Limit ($)</label>
+                <input id="ctrl-daily-usd" type="number" min="0" max="1000" step="0.05" value="0.50">
+              </div>
+              <div class="field">
+                <label for="ctrl-monthly-usd">Global Monthly USD Spend Limit ($)</label>
+                <input id="ctrl-monthly-usd" type="number" min="0" max="10000" step="0.25" value="5.00">
+              </div>
+              <div class="field">
+                <label for="ctrl-daily-req-cap">Global Daily Request Cap (0 = Unlimited)</label>
+                <input id="ctrl-daily-req-cap" type="number" min="0" max="200000" step="50" value="2500">
+              </div>
+              <div class="field">
+                <label for="ctrl-user-req-cap">Per-User Daily Request Cap (0 = Unlimited)</label>
+                <input id="ctrl-user-req-cap" type="number" min="0" max="20000" step="10" value="150">
+              </div>
+              <div class="field">
+                <label for="ctrl-user-usd">Per-User Daily USD Cap ($)</label>
+                <input id="ctrl-user-usd" type="number" min="0" max="500" step="0.05" value="0.15">
+              </div>
+              <div class="field">
+                <label for="ctrl-max-in-tokens">Max Input Tokens / Request</label>
+                <input id="ctrl-max-in-tokens" type="number" min="800" max="64000" step="200" value="6000">
+              </div>
+              <div class="field">
+                <label for="ctrl-max-out-tokens">Default Max Output Tokens / Reply</label>
+                <input id="ctrl-max-out-tokens" type="number" min="120" max="4096" step="50" value="600">
+              </div>
+              <div class="field">
+                <label for="ctrl-summarize-every">Summarize Chat Every N Messages</label>
+                <input id="ctrl-summarize-every" type="number" min="6" max="60" step="1" value="14">
               </div>
             </div>
 
@@ -2571,6 +2707,107 @@ ${sharedStyles}
             </details>
           </div>
 
+          <div class="panel" aria-label="Credit Optimization and Spending Analytics">
+            <div class="panel-head">
+              <div>
+                <h2>Credit Optimization &amp; Spending Analytics</h2>
+                <p class="panel-copy">Real-time OpenRouter token savings, cache hit rates, daily/monthly spend caps, budget threshold alerts, and usage breakdowns by model, feature, and user.</p>
+              </div>
+              <div class="view-actions">
+                <span id="ai-alerts-pill" class="ai-badge ok">0 Active Alerts</span>
+                <button id="ai-analytics-refresh-btn" class="btn-sm" type="button">Refresh Analytics</button>
+                <button id="ctrl-ack-alerts-btn" class="btn-sm btn-ghost" type="button">Acknowledge Alerts</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-cell">
+                <span class="kpi-label">Today Spend / Daily Cap</span>
+                <strong id="ai-spend-kpi-today" class="kpi-val">$0.0000</strong>
+                <span id="ai-spend-kpi-today-sub" class="kpi-sub">0 reqs today</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Monthly Spend / Limit</span>
+                <strong id="ai-spend-kpi-month" class="kpi-val">$0.0000</strong>
+                <span id="ai-spend-kpi-month-sub" class="kpi-sub">0 reqs this month</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Tokens Used Today</span>
+                <strong id="ai-spend-kpi-tokens" class="kpi-val">0</strong>
+                <span id="ai-spend-kpi-tokens-sub" class="kpi-sub">0 in / 0 out</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Cache Hits &amp; Saved</span>
+                <strong id="ai-spend-kpi-cache" class="kpi-val">0 hits</strong>
+                <span id="ai-spend-kpi-cache-sub" class="kpi-sub">0 tokens saved</span>
+              </div>
+            </div>
+
+            <div id="ai-budget-alerts-list" class="logs-list" style="max-height:190px;margin-bottom:14px">
+              <div class="log-row"><div class="log-main"><div class="log-head"><span class="log-cat">OK</span><span>No active budget or quota alerts.</span></div></div></div>
+            </div>
+
+            <details class="doc-details" open>
+              <summary><span>Usage by Model (Last 30 Days)</span><span>Toggle ▾</span></summary>
+              <div class="table-wrap" style="margin-top:10px">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Model ID</th>
+                      <th>Requests</th>
+                      <th>Cached</th>
+                      <th>Failed</th>
+                      <th>Tokens (In / Out)</th>
+                      <th>Avg Latency</th>
+                      <th class="th-right">Est. Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ai-analytics-model-tbody">
+                    <tr><td colspan="7" style="text-align:center;padding:14px;color:var(--text-muted)">Loading model analytics…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+
+            <details class="doc-details">
+              <summary><span>Usage by Feature &amp; Top Active Users (30 Days)</span><span>Expand ▾</span></summary>
+              <div class="table-wrap" style="margin-top:10px;margin-bottom:12px">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Feature</th>
+                      <th>Today / Cap</th>
+                      <th>30d Requests</th>
+                      <th>Cached</th>
+                      <th>Failed</th>
+                      <th>Tokens</th>
+                      <th class="th-right">Est. Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ai-analytics-feature-tbody">
+                    <tr><td colspan="7" style="text-align:center;padding:14px;color:var(--text-muted)">Loading feature breakdown…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>User</th>
+                      <th>Today Reqs</th>
+                      <th>30d Requests</th>
+                      <th>Total Tokens</th>
+                      <th class="th-right">Today / 30d USD</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ai-analytics-user-tbody">
+                    <tr><td colspan="5" style="text-align:center;padding:14px;color:var(--text-muted)">No per-user AI requests logged yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+
           <div class="panel" aria-label="OpenRouter API Key Pool and Bulk Upload">
             <div class="panel-head">
               <div>
@@ -2583,12 +2820,12 @@ ${sharedStyles}
             <label id="ai-keys-dropzone" class="key-dropzone" for="ai-keys-file-input">
               <input id="ai-keys-file-input" type="file" accept=".txt,text/plain" style="display:none">
               <span class="key-dropzone-title">Drop a .txt file of OpenRouter keys here, or click to browse</span>
-              <span class="key-dropzone-sub">Supports 1–25 keys per upload (one <code>sk-or-v1-...</code> per line, or <code>Label | sk-or-v1-...</code>). Autosaves &amp; tests every key immediately using 0 credits.</span>
+              <span class="key-dropzone-sub">Supports 1–200 keys per upload (one <code>sk-or-v1-...</code> per line, or <code>Label | sk-or-v1-...</code>). Autosaves &amp; tests every key immediately using 0 credits.</span>
             </label>
 
             <div class="form-grid">
               <div class="field full">
-                <label for="ai-keys-paste-input">Or Paste New OpenRouter Keys (1 or up to 25 keys, one per line)</label>
+                <label for="ai-keys-paste-input">Or Paste New OpenRouter Keys (1–200 keys, one per line)</label>
                 <textarea id="ai-keys-paste-input" rows="3" autocomplete="off" spellcheck="false" placeholder="sk-or-v1-...&#10;Key 2 | sk-or-v1-..."></textarea>
               </div>
             </div>
@@ -2600,7 +2837,21 @@ ${sharedStyles}
             <div id="ai-keys-notice" class="notice" role="status" aria-live="polite"></div>
             <div id="ai-keys-upload-results" class="key-upload-results" aria-live="polite"></div>
 
-            <div class="table-wrap" style="margin-top:12px">
+            <div class="table-toolbar" style="margin-top:14px">
+              <div class="segmented" id="ai-keys-filter-bar" role="tablist" aria-label="Filter saved OpenRouter keys">
+                <button type="button" class="active" data-key-filter="all">All</button>
+                <button type="button" data-key-filter="active10">Active 10 Batch</button>
+                <button type="button" data-key-filter="reserve">DB Reserve</button>
+                <button type="button" data-key-filter="exhausted">Exhausted</button>
+                <button type="button" data-key-filter="invalid">Invalid / Paused</button>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                <span id="ai-keys-visible-count" class="meta-inline">0 keys</span>
+                <input id="ai-keys-search" class="table-search" type="search" placeholder="Search key label or masked ID…">
+              </div>
+            </div>
+
+            <div class="table-wrap" style="margin-top:10px">
               <table>
                 <thead>
                   <tr>
@@ -3892,7 +4143,13 @@ ${sharedPwaScript}
         sec.classList.toggle("active", sec.getAttribute("data-tab-section") === activeTab);
       });
       document.querySelectorAll("[data-nav-tab]").forEach((btn) => {
-        btn.classList.toggle("active", btn.getAttribute("data-nav-tab") === activeTab);
+        const isCurrent = btn.getAttribute("data-nav-tab") === activeTab;
+        btn.classList.toggle("active", isCurrent);
+        if (isCurrent && btn.classList.contains("bottom-tab") && typeof btn.scrollIntoView === "function") {
+          try {
+            btn.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+          } catch {}
+        }
       });
       if ($("breadcrumb-view")) {
         $("breadcrumb-view").textContent = TAB_LABELS[activeTab] || "Overview";
@@ -4964,7 +5221,7 @@ ${sharedPwaScript}
             fleetConnections.find((c) => c.liveSocket && c.phoneNumber) ||
             fleetConnections[0];
           if (primaryConn) {
-            if ($("wa-phone") && !$("wa-phone").value.trim() && primaryConn.phoneNumber) {
+            if ($("wa-phone") && !waPhoneDirty && !$("wa-phone").value.trim() && primaryConn.phoneNumber) {
               $("wa-phone").value = primaryConn.phoneNumber;
             }
             if (!currentConnection && $("wa-state")) {
@@ -5180,6 +5437,30 @@ ${sharedPwaScript}
       }
     }
 
+    let pairingPollTimer = null;
+    let pairingRawCode = "";
+
+    function formatPairingCodeDisplay(code) {
+      const clean = String(code || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+      if (clean.length === 8) return clean.slice(0, 4) + "-" + clean.slice(4);
+      return String(code || "").trim();
+    }
+
+    function stopPairingFastPoll() {
+      if (pairingPollTimer) {
+        clearInterval(pairingPollTimer);
+        pairingPollTimer = null;
+      }
+    }
+
+    function startPairingFastPoll() {
+      if (pairingPollTimer) return;
+      pairingPollTimer = setInterval(() => {
+        if (document.visibilityState !== "visible" || navigator.onLine === false) return;
+        void Promise.allSettled([refreshWhatsApp(), refreshOverview()]);
+      }, 2200);
+    }
+
     function applyWhatsAppSnapshot(data, fromCache) {
       currentConnection = data;
       const stateLabel = !data.exists
@@ -5194,32 +5475,44 @@ ${sharedPwaScript}
       $("disconnect-button").classList.toggle("hidden", !data.exists);
       $("connect-button").disabled = Boolean(data.hasSavedSession);
       $("connect-button").textContent = data.hasSavedSession ? "Unlink Before Linking" : "Link WhatsApp";
+      pairingRawCode = !fromCache && data.pairingCode ? String(data.pairingCode).replace(/[^A-Za-z0-9]/g, "") : "";
       $("pairing-code-wrap").classList.toggle("visible", Boolean(!fromCache && data.pairingCode));
-      $("pairing-code").textContent = !fromCache && data.pairingCode ? data.pairingCode : "";
+      $("pairing-code").textContent = !fromCache && data.pairingCode ? formatPairingCodeDisplay(data.pairingCode) : "";
       $("qr-box").classList.toggle("visible", Boolean(!fromCache && data.qrDataUrl));
       if (!fromCache && data.qrDataUrl) $("qr-image").src = data.qrDataUrl;
       if (fromCache || (!data.pairingCode && !data.qrDataUrl)) $("qr-image").removeAttribute("src");
 
+      if (!fromCache && (data.status === "waiting_pairing_code" || data.status === "waiting_qr" || data.status === "initializing" || data.status === "reconnecting") && !data.liveSocket) {
+        startPairingFastPoll();
+      } else if (!fromCache && (data.liveSocket || data.status === "connected" || data.status === "error" || !data.exists)) {
+        stopPairingFastPoll();
+      }
+
       if (data.status === "connected" && data.liveSocket !== false) {
         $("pairing-hint").textContent = fromCache
           ? "Last known status: Linked and always-on. Refresh to confirm live state."
-          : "WhatsApp is linked and always-on. Incoming messages and !commands run 24/7 even when the phone is offline.";
+          : "WhatsApp is linked and always-on. Incoming messages and commands run 24/7 even when the phone is offline.";
       } else if (data.connecting || data.status === "reconnecting" || data.status === "initializing" || data.status === "connected") {
         $("pairing-hint").textContent = "WhatsApp session is auto-reconnecting in the background using saved Neon keys.";
       } else if (data.status === "waiting_pairing_code" || data.status === "waiting_qr") {
         $("pairing-hint").textContent = (!fromCache && !data.pairingCode && !data.qrDataUrl)
-          ? "Pairing code expired. Tap Start New Pairing to generate a fresh code."
-          : "Open WhatsApp → Linked devices → Link a device, then enter the code or scan the QR before expiry.";
+          ? "Pairing code expired. Tap Link WhatsApp to generate a fresh code."
+          : "Open WhatsApp → Settings → Linked devices → Link a device → Link with phone number instead, then enter the 8-character code.";
       } else if (data.needsAttention) {
         $("pairing-hint").textContent = (!fromCache && data.lastError)
-          ? "Connection needs attention: " + data.lastError + " — Tap Start New Pairing to link cleanly."
-          : "Connection needs attention. Tap Reconnect Saved Session or Start New Pairing to link cleanly.";
+          ? "Connection needs attention: " + data.lastError + " — Tap Link WhatsApp or Reconnect to link cleanly."
+          : "Connection needs attention. Tap Reconnect WhatsApp or Link WhatsApp to link cleanly.";
       } else {
         $("pairing-hint").textContent = "Open WhatsApp on your phone → Linked devices → Link a device, then enter the code or scan the QR.";
       }
       if (!fromCache && (data.pairingCodeExpiresAt || data.qrExpiresAt)) {
         const expiry = new Date(data.pairingCodeExpiresAt || data.qrExpiresAt);
-        if (Number.isFinite(expiry.getTime())) $("pairing-hint").textContent += " Expires at " + expiry.toLocaleTimeString() + ".";
+        if (Number.isFinite(expiry.getTime())) {
+          const secsLeft = Math.max(0, Math.round((expiry.getTime() - Date.now()) / 1000));
+          $("pairing-hint").textContent += secsLeft > 0
+            ? " (" + Math.floor(secsLeft / 60) + "m " + (secsLeft % 60) + "s remaining)"
+            : " (Expired — tap Link WhatsApp again)";
+        }
       }
     }
 
@@ -6074,6 +6367,12 @@ ${sharedPwaScript}
         platformUsers = Array.isArray(data.users) ? data.users : [];
         populateUserSelectors();
         renderUsersDirectory();
+        if ($("wa-phone") && !waPhoneDirty && !$("wa-phone").value.trim()) {
+          const adminUser = platformUsers.find((u) => u.role === "admin" && u.phone) || platformUsers.find((u) => u.phone);
+          if (adminUser && adminUser.phone) {
+            $("wa-phone").value = adminUser.phone;
+          }
+        }
         if (selectedDirectoryUserId) {
           void Promise.allSettled([loadDirectoryContacts(), loadStatusViewer()]);
         }
@@ -6245,15 +6544,20 @@ ${sharedPwaScript}
       } catch {}
     }
 
+    let hasTokenHeaderSession = false;
+    try {
+      hasTokenHeaderSession = Boolean(sessionStorage.getItem("ub_admin_token"));
+    } catch {}
+
     function connectAdminWebSocket() {
-      if (navigator.onLine === false || typeof WebSocket !== "function") return;
+      if (navigator.onLine === false || document.visibilityState === "hidden" || typeof WebSocket !== "function") return;
       if (adminWs && (adminWs.readyState === WebSocket.OPEN || adminWs.readyState === WebSocket.CONNECTING)) return;
       const proto = window.location.protocol === "https:" ? "wss://" : "ws://";
       const pill = $("ws-status-pill");
       try {
         const ws = new WebSocket(proto + window.location.host + "/admin/ws");
         adminWs = ws;
-        if (pill) pill.textContent = "WS Connecting";
+        if (pill) pill.textContent = "Connecting";
 
         ws.addEventListener("open", () => {
           adminWsAttempts = 0;
@@ -6287,8 +6591,15 @@ ${sharedPwaScript}
 
         ws.addEventListener("close", () => {
           adminWs = null;
+          if (hasTokenHeaderSession && adminWsAttempts >= 1) {
+            if (pill) {
+              pill.textContent = "Live Sync";
+              pill.style.color = "#34d399";
+            }
+            return;
+          }
           if (pill) {
-            pill.textContent = "WS Reconnecting";
+            pill.textContent = "Reconnecting";
             pill.style.color = "#fbbf24";
           }
           const delay = Math.min(15000, 1500 * Math.pow(1.5, Math.min(adminWsAttempts, 6)));
@@ -6297,9 +6608,12 @@ ${sharedPwaScript}
           adminWsReconnectTimer = setTimeout(connectAdminWebSocket, delay);
         });
       } catch {
-        if (pill) pill.textContent = "WS Unavailable";
+        if (pill) pill.textContent = "Live Sync";
       }
     }
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") connectAdminWebSocket();
+    });
 
     if ($("dir-user-select")) {
       $("dir-user-select").addEventListener("change", function () {
@@ -6856,14 +7170,16 @@ ${sharedPwaScript}
 
     if ($("copy-pairing-code")) {
       $("copy-pairing-code").addEventListener("click", async function () {
-        const code = $("pairing-code").textContent.trim();
+        const code = pairingRawCode || $("pairing-code").textContent.replace(/[^A-Za-z0-9]/g, "").trim();
         if (!code) return;
         try {
           await navigator.clipboard.writeText(code);
           this.textContent = "Copied Code";
-          showToast("Pairing code copied", false);
+          showToast("Pairing code copied (" + code + ")", false);
           setTimeout(() => { this.textContent = "Copy Pairing Code"; }, 1600);
-        } catch {}
+        } catch {
+          showToast("Tap and hold the code to copy", true);
+        }
       });
     }
 
@@ -6891,26 +7207,31 @@ ${sharedPwaScript}
         return;
       }
       if (currentConnection && currentConnection.hasSavedSession) {
-        notice("wa-notice", "A saved session exists. Reconnect it, or disconnect it before linking a new device.", true);
+        notice("wa-notice", "A saved session exists. Reconnect it, or unlink it before linking a new device.", true);
         return;
       }
-      setButtonLoading("connect-button", true, "Pairing…");
+      setButtonLoading("connect-button", true, "Generating code…");
       $("pairing-code-wrap").classList.remove("visible");
       $("qr-box").classList.remove("visible");
       try {
         const data = await api("/admin/api/whatsapp/connect", {
           method: "POST",
+          timeoutMs: 28000,
           body: { phoneNumber: $("wa-phone").value.trim(), method: $("wa-method").value },
         });
         if (data.pairingCode) {
-          $("pairing-code").textContent = data.pairingCode;
+          pairingRawCode = String(data.pairingCode).replace(/[^A-Za-z0-9]/g, "");
+          $("pairing-code").textContent = formatPairingCodeDisplay(data.pairingCode);
           $("pairing-code-wrap").classList.add("visible");
-        }
-        if (data.qrDataUrl) {
+          notice("wa-notice", "Pairing code ready! Open WhatsApp → Linked devices → Link with phone number and enter the code above.", false);
+        } else if (data.qrDataUrl) {
           $("qr-image").src = data.qrDataUrl;
           $("qr-box").classList.add("visible");
+          notice("wa-notice", "QR code ready! Scan it from WhatsApp → Linked devices → Link a device.", false);
+        } else {
+          notice("wa-notice", "Waiting for WhatsApp handshake… Keep this page open for a few seconds or retry.", true);
         }
-        notice("wa-notice", "Pairing started. Complete confirmation inside WhatsApp → Linked devices.", false);
+        startPairingFastPoll();
         await Promise.allSettled([refreshWhatsApp(), refreshOverview()]);
       } catch (error) {
         notice("wa-notice", error.message || "WhatsApp pairing could not start.", true);
@@ -7229,7 +7550,7 @@ ${sharedPwaScript}
           populateFastModelPickers();
           notice("modality-notice", "Saved AI routing for Text, Photos, Voice Notes, and Videos across active users.", false);
           showToast("Saved modality AI preferences", false);
-          await Promise.allSettled([loadProviders(editingProviderId), selectedSettingsUserId ? loadUserSettings(selectedSettingsUserId) : Promise.resolve()]);
+          await Promise.allSettled([loadProviders(editingProviderId), loadAiControlState(), selectedSettingsUserId ? loadUserSettings(selectedSettingsUserId) : Promise.resolve()]);
         } catch (error) {
           notice("modality-notice", error.message || "Could not save modality AI preferences.", true);
         } finally {
@@ -7245,13 +7566,13 @@ ${sharedPwaScript}
         try {
           const data = await api("/admin/api/providers/select-model", {
             method: "POST",
-            body: { applyAll: true, textModel: null, imageModel: null, audioModel: null, videoModel: null }
+            body: { applyAll: true, textModel: null, imageModel: null, audioModel: null, videoModel: null, singleModelLock: false }
           });
           if (data.activeModalityModels) activeModalityModelsState = data.activeModalityModels;
           populateFastModelPickers();
           notice("modality-notice", "Reset all inputs (Text, Photo, Voice, Video) to Auto Free OpenRouter Pool.", false);
           showToast("All AI inputs set to Auto Free Pool", false);
-          await Promise.allSettled([loadProviders(editingProviderId), selectedSettingsUserId ? loadUserSettings(selectedSettingsUserId) : Promise.resolve()]);
+          await Promise.allSettled([loadProviders(editingProviderId), loadAiControlState(), selectedSettingsUserId ? loadUserSettings(selectedSettingsUserId) : Promise.resolve()]);
         } catch (error) {
           notice("modality-notice", error.message || "Could not reset AI preferences.", true);
         } finally {
@@ -7673,6 +7994,7 @@ ${sharedPwaScript}
 
     let aiCtrlState = null;
     let aiCtrlFilter = "free_verified";
+    let aiKeyFilter = "all";
 
     function aiStatusBadgeClass(status) {
       const s = String(status || "");
@@ -7683,10 +8005,21 @@ ${sharedPwaScript}
     }
 
     function syncAiCtrlToggleBadges() {
+      const freeOnlyOn = $("ctrl-free-only") ? Boolean($("ctrl-free-only").checked) : true;
+      const paidFbEl = $("ctrl-allow-paid-fallback");
+      if (paidFbEl) {
+        if (freeOnlyOn && paidFbEl.checked) paidFbEl.checked = false;
+        paidFbEl.disabled = freeOnlyOn;
+      }
       const pairs = [
         ["ctrl-free-only", "ctrl-free-only-badge"],
+        ["ctrl-text-only", "ctrl-text-only-badge"],
+        ["ctrl-single-model-lock", "ctrl-single-model-lock-badge"],
         ["ctrl-auto-select", "ctrl-auto-select-badge"],
-        ["ctrl-free-router", "ctrl-free-router-badge"]
+        ["ctrl-free-router", "ctrl-free-router-badge"],
+        ["ctrl-allow-paid-fallback", "ctrl-allow-paid-fallback-badge"],
+        ["ctrl-response-cache", "ctrl-response-cache-badge"],
+        ["ctrl-auto-summarize", "ctrl-auto-summarize-badge"]
       ];
       for (const [inputId, badgeId] of pairs) {
         const el = $(inputId);
@@ -7698,6 +8031,185 @@ ${sharedPwaScript}
       }
     }
 
+    function renderAiSpendAnalytics(analytics) {
+      if (!analytics) return;
+      const totals = analytics.totals || {};
+      const budgets = analytics.budgets || {};
+
+      if ($("ai-spend-kpi-today")) {
+        $("ai-spend-kpi-today").textContent = "$" + Number(totals.todayCostUsd || 0).toFixed(4);
+      }
+      if ($("ai-spend-kpi-today-sub")) {
+        const capTxt = budgets.dailyRequestCap > 0 ? ("/" + String(budgets.dailyRequestCap)) : "";
+        $("ai-spend-kpi-today-sub").textContent =
+          String(totals.todayRequests || 0) + capTxt + " reqs · $" + Number(budgets.dailyUsdLimit || 0).toFixed(2) + " daily limit";
+      }
+      if ($("ai-spend-kpi-month")) {
+        $("ai-spend-kpi-month").textContent = "$" + Number(totals.monthlyCostUsd || 0).toFixed(4);
+      }
+      if ($("ai-spend-kpi-month-sub")) {
+        $("ai-spend-kpi-month-sub").textContent =
+          String(totals.monthlyRequests || 0) + " reqs · $" + Number(budgets.monthlyUsdLimit || 0).toFixed(2) + " monthly cap";
+      }
+      if ($("ai-spend-kpi-tokens")) {
+        $("ai-spend-kpi-tokens").textContent = Number(totals.todayTotalTokens || 0).toLocaleString();
+      }
+      if ($("ai-spend-kpi-tokens-sub")) {
+        $("ai-spend-kpi-tokens-sub").textContent =
+          Number(totals.todayPromptTokens || 0).toLocaleString() + " in / " + Number(totals.todayCompletionTokens || 0).toLocaleString() + " out";
+      }
+      if ($("ai-spend-kpi-cache")) {
+        $("ai-spend-kpi-cache").textContent = Number(totals.cacheHitCount || 0).toLocaleString() + " hits";
+      }
+      if ($("ai-spend-kpi-cache-sub")) {
+        $("ai-spend-kpi-cache-sub").textContent =
+          Number(totals.cacheTokensSaved || 0).toLocaleString() + " tokens saved (" + Number(totals.todayCached || 0) + " today)";
+      }
+
+      const unack = Number(analytics.unacknowledgedAlerts || 0);
+      const alertsPill = $("ai-alerts-pill");
+      if (alertsPill) {
+        alertsPill.textContent = unack === 0 ? "0 Active Alerts" : (String(unack) + " Active Alert" + (unack === 1 ? "" : "s"));
+        alertsPill.className = "ai-badge " + (unack === 0 ? "ok" : "warn");
+      }
+
+      const alertsList = $("ai-budget-alerts-list");
+      if (alertsList) {
+        alertsList.replaceChildren();
+        const alerts = Array.isArray(analytics.alerts) ? analytics.alerts : [];
+        if (!alerts.length) {
+          const emptyRow = document.createElement("div");
+          emptyRow.className = "log-row";
+          const main = document.createElement("div");
+          main.className = "log-main";
+          const head = document.createElement("div");
+          head.className = "log-head";
+          const cat = document.createElement("span");
+          cat.className = "log-cat";
+          cat.textContent = "OK";
+          const txt = document.createElement("span");
+          txt.textContent = "No budget threshold or spend alerts triggered.";
+          head.append(cat, txt);
+          main.append(head);
+          emptyRow.append(main);
+          alertsList.append(emptyRow);
+        } else {
+          for (const al of alerts) {
+            const row = document.createElement("div");
+            row.className = "log-row" + (!al.acknowledged && al.severity === "critical" ? " err" : "");
+            const main = document.createElement("div");
+            main.className = "log-main";
+            const head = document.createElement("div");
+            head.className = "log-head";
+            const cat = document.createElement("span");
+            cat.className = "log-cat";
+            cat.textContent = String(al.severity || "info").toUpperCase() + (al.acknowledged ? " · ACK" : "");
+            const txt = document.createElement("span");
+            txt.textContent = al.message || al.alertType || "Budget notice";
+            head.append(cat, txt);
+            main.append(head);
+            const tm = document.createElement("div");
+            tm.className = "log-time";
+            tm.textContent = formatRelative(al.createdAt);
+            row.append(main, tm);
+            alertsList.append(row);
+          }
+        }
+      }
+
+      const mkCell = (txt, cls) => {
+        const td = document.createElement("td");
+        if (cls) td.className = cls;
+        td.textContent = txt;
+        return td;
+      };
+
+      const mBody = $("ai-analytics-model-tbody");
+      if (mBody) {
+        mBody.replaceChildren();
+        const rows = Array.isArray(analytics.byModel) ? analytics.byModel : [];
+        if (!rows.length) {
+          const tr = document.createElement("tr");
+          const td = mkCell("No AI model telemetry logged yet.", null);
+          td.colSpan = 7;
+          td.style.textAlign = "center";
+          td.style.color = "var(--text-muted)";
+          tr.append(td);
+          mBody.append(tr);
+        } else {
+          for (const m of rows) {
+            const tr = document.createElement("tr");
+            tr.append(
+              mkCell(m.modelId + (m.freeRequests > 0 && m.paidRequests === 0 ? " (Free)" : "")),
+              mkCell(String(m.requests || 0)),
+              mkCell(String(m.cached || 0)),
+              mkCell(String(m.failed || 0), (m.failed || 0) > 0 ? "state-warn" : ""),
+              mkCell(Number(m.promptTokens || 0).toLocaleString() + " / " + Number(m.completionTokens || 0).toLocaleString()),
+              mkCell(m.avgLatencyMs ? (String(m.avgLatencyMs) + "ms") : "—"),
+              mkCell("$" + Number(m.costUsd || 0).toFixed(4), "td-right")
+            );
+            mBody.append(tr);
+          }
+        }
+      }
+
+      const fBody = $("ai-analytics-feature-tbody");
+      if (fBody) {
+        fBody.replaceChildren();
+        const rows = Array.isArray(analytics.byFeature) ? analytics.byFeature : [];
+        if (!rows.length) {
+          const tr = document.createElement("tr");
+          const td = mkCell("No feature usage logged yet.", null);
+          td.colSpan = 7;
+          td.style.textAlign = "center";
+          td.style.color = "var(--text-muted)";
+          tr.append(td);
+          fBody.append(tr);
+        } else {
+          for (const f of rows) {
+            const tr = document.createElement("tr");
+            tr.append(
+              mkCell(String(f.feature || "chat")),
+              mkCell(String(f.todayRequests || 0) + (f.dailyCap > 0 ? (" / " + String(f.dailyCap)) : "")),
+              mkCell(String(f.requests || 0)),
+              mkCell(String(f.cached || 0)),
+              mkCell(String(f.failed || 0), (f.failed || 0) > 0 ? "state-warn" : ""),
+              mkCell(Number(f.totalTokens || 0).toLocaleString()),
+              mkCell("$" + Number(f.costUsd || 0).toFixed(4), "td-right")
+            );
+            fBody.append(tr);
+          }
+        }
+      }
+
+      const uBody = $("ai-analytics-user-tbody");
+      if (uBody) {
+        uBody.replaceChildren();
+        const rows = Array.isArray(analytics.byUser) ? analytics.byUser : [];
+        if (!rows.length) {
+          const tr = document.createElement("tr");
+          const td = mkCell("No per-user AI requests logged yet.", null);
+          td.colSpan = 5;
+          td.style.textAlign = "center";
+          td.style.color = "var(--text-muted)";
+          tr.append(td);
+          uBody.append(tr);
+        } else {
+          for (const u of rows) {
+            const tr = document.createElement("tr");
+            tr.append(
+              mkCell(u.displayName || u.userId),
+              mkCell(String(u.todayRequests || 0)),
+              mkCell(String(u.requests || 0)),
+              mkCell(Number(u.totalTokens || 0).toLocaleString()),
+              mkCell("$" + Number(u.todayCostUsd || 0).toFixed(4) + " / $" + Number(u.costUsd || 0).toFixed(4), "td-right")
+            );
+            uBody.append(tr);
+          }
+        }
+      }
+    }
+
     function renderAiControlState(state) {
       if (!state) return;
       aiCtrlState = state;
@@ -7706,15 +8218,34 @@ ${sharedPwaScript}
       const counts = state.summaryCounts || {};
 
       if ($("ctrl-free-only")) $("ctrl-free-only").checked = cfg.freeOnlyMode !== false;
+      if ($("ctrl-allow-paid-fallback")) $("ctrl-allow-paid-fallback").checked = Boolean(cfg.allowPaidFallback) && cfg.freeOnlyMode === false;
+      if ($("ctrl-text-only")) $("ctrl-text-only").checked = cfg.textOnlyMode !== false;
+      if ($("ctrl-single-model-lock")) $("ctrl-single-model-lock").checked = Boolean(cfg.singleModelLock);
       if ($("ctrl-auto-select")) $("ctrl-auto-select").checked = cfg.autoSelectEnabled !== false;
       if ($("ctrl-free-router")) $("ctrl-free-router").checked = cfg.useOpenRouterFreeRouter !== false;
+      if ($("ctrl-response-cache")) $("ctrl-response-cache").checked = cfg.responseCacheEnabled !== false;
+      if ($("ctrl-auto-summarize")) $("ctrl-auto-summarize").checked = cfg.autoSummarizeEnabled !== false;
       if ($("ctrl-test-freq")) $("ctrl-test-freq").value = String(cfg.testFrequencyMinutes || 1440);
       if ($("ctrl-max-probes")) $("ctrl-max-probes").value = String(cfg.maxTestsPerCycle || 1);
+      if ($("ctrl-daily-usd")) $("ctrl-daily-usd").value = String(cfg.globalDailyBudgetUsd ?? 0.5);
+      if ($("ctrl-monthly-usd")) $("ctrl-monthly-usd").value = String(cfg.globalMonthlyBudgetUsd ?? 5.0);
+      if ($("ctrl-daily-req-cap")) $("ctrl-daily-req-cap").value = String(cfg.globalDailyRequestCap ?? 2500);
+      if ($("ctrl-user-req-cap")) $("ctrl-user-req-cap").value = String(cfg.perUserDailyRequestCap ?? 150);
+      if ($("ctrl-user-usd")) $("ctrl-user-usd").value = String(cfg.perUserDailyBudgetUsd ?? 0.15);
+      if ($("ctrl-max-in-tokens")) $("ctrl-max-in-tokens").value = String(cfg.maxInputTokensPerRequest ?? 6000);
+      if ($("ctrl-max-out-tokens")) $("ctrl-max-out-tokens").value = String(cfg.maxOutputTokensDefault ?? 600);
+      if ($("ctrl-summarize-every")) $("ctrl-summarize-every").value = String(cfg.summarizeEveryMessages ?? 14);
       syncAiCtrlToggleBadges();
 
       const shieldPill = $("ai-ctrl-shield-pill");
       if (shieldPill) {
-        shieldPill.textContent = cfg.freeOnlyMode !== false ? "FREE ONLY: ON" : "PAID ALLOWED (ADMIN)";
+        const shieldParts = [
+          cfg.freeOnlyMode !== false ? "FREE ONLY: ON" : (cfg.allowPaidFallback ? "PAID FALLBACK: ON" : "FREE ONLY OFF (PAID LOCKED)")
+        ];
+        if (cfg.textOnlyMode !== false) shieldParts.push("TEXT-ONLY");
+        if (cfg.responseCacheEnabled !== false) shieldParts.push("CACHE ON");
+        if (cfg.singleModelLock && cfg.preferredModelId) shieldParts.push("LOCKED");
+        shieldPill.textContent = shieldParts.join(" · ");
         shieldPill.className = "ai-badge " + (cfg.freeOnlyMode !== false ? "ok" : "warn");
       }
 
@@ -7741,7 +8272,7 @@ ${sharedPwaScript}
             : (quota.hasKey ? "Active" : "No Key");
       }
       if ($("ai-kpi-quota-sub")) {
-        const usedTxt = quota.dailyUsed !== null && quota.dailyUsed !== undefined ? ("Used: " + quota.dailyUsed + " today") : "Daily usage unknown";
+        const usedTxt = quota.dailyUsed !== null && quota.dailyUsed !== undefined ? ("Used: " + quota.dailyUsed + " today") : "Daily usage tracked";
         $("ai-kpi-quota-sub").textContent = usedTxt + (quota.keyLabel ? (" · " + quota.keyLabel) : "");
       }
       if ($("ai-kpi-rpm")) {
@@ -7769,14 +8300,19 @@ ${sharedPwaScript}
         } else {
           banner.className = "logs-summary";
           strong.textContent = cfg.freeOnlyMode !== false ? "Paid-Usage Shield Active: " : "Paid Models Enabled by Admin: ";
-          banner.append(
-            strong,
-            document.createTextNode(
-              cfg.freeOnlyMode !== false
-                ? "All paid models & providers are blocked. Only verified $0 OpenRouter models run."
-                : "Paid fallback is currently allowed by administrator override."
-            )
+          const modeNotes = [];
+          modeNotes.push(
+            cfg.freeOnlyMode !== false
+              ? "All paid models & providers are blocked."
+              : "Paid fallback is currently allowed by admin."
           );
+          if (cfg.textOnlyMode !== false) {
+            modeNotes.push("Text-Only Mode ON (non-text media blocked with 0 credits).");
+          }
+          if (cfg.singleModelLock && cfg.preferredModelId) {
+            modeNotes.push("Locked app-wide to " + cfg.preferredModelId + ".");
+          }
+          banner.append(strong, document.createTextNode(modeNotes.join(" ")));
         }
       }
 
@@ -7787,12 +8323,23 @@ ${sharedPwaScript}
         autoOpt.value = "";
         autoOpt.textContent = "Auto Rank by Health, Latency & Task Fit";
         prefSel.append(autoOpt);
-        const freeModels = (state.models || []).filter((m) => m.freeVerified && m.status !== "EXPIRED_REMOVED");
-        for (const m of freeModels) {
+        const allowPaid = cfg.freeOnlyMode === false;
+        const candidateModels = (state.models || []).filter(
+          (m) => m.status !== "EXPIRED_REMOVED" && (m.freeVerified || allowPaid)
+        );
+        const seenIds = new Set();
+        for (const m of candidateModels) {
+          seenIds.add(m.modelId);
           const opt = document.createElement("option");
           opt.value = m.modelId;
-          opt.textContent = m.displayName + " (" + m.modelId + ")";
+          opt.textContent = (m.displayName || m.modelId) + " (" + m.modelId + ")";
           prefSel.append(opt);
+        }
+        if (cfg.preferredModelId && !seenIds.has(cfg.preferredModelId)) {
+          const customOpt = document.createElement("option");
+          customOpt.value = cfg.preferredModelId;
+          customOpt.textContent = cfg.preferredModelId + " (Saved Custom)";
+          prefSel.append(customOpt);
         }
         prefSel.value = cfg.preferredModelId || "";
       }
@@ -7817,6 +8364,7 @@ ${sharedPwaScript}
         }
       }
 
+      renderAiSpendAnalytics(state.analytics || null);
       renderAiKeyPool(state.keyPool || [], state.keySummary || null, cfg);
       renderAiRegistryTable();
       renderAiHistoryAndAudit();
@@ -7842,7 +8390,24 @@ ${sharedPwaScript}
       const tbody = $("ai-keys-tbody");
       if (!tbody) return;
       tbody.replaceChildren();
-      const list = Array.isArray(keys) ? keys : [];
+      const allKeys = Array.isArray(keys) ? keys : [];
+      const keySearch = ($("ai-keys-search") ? $("ai-keys-search").value : "").trim().toLowerCase();
+      const list = allKeys.filter((k) => {
+        const st = String(k.status || "UNTESTED");
+        const tier = String(k.poolTier || "");
+        if (aiKeyFilter === "active10" && tier !== "ACTIVE_10") return false;
+        if (aiKeyFilter === "reserve" && tier !== "DB_RESERVE") return false;
+        if (aiKeyFilter === "exhausted" && st !== "QUOTA_EXHAUSTED" && st !== "RATE_LIMITED") return false;
+        if (aiKeyFilter === "invalid" && st !== "INVALID" && k.enabled !== false) return false;
+        if (keySearch) {
+          const hay = ((k.label || "") + " " + (k.maskedKey || "") + " " + st + " " + tier).toLowerCase();
+          if (!hay.includes(keySearch)) return false;
+        }
+        return true;
+      });
+      if ($("ai-keys-visible-count")) {
+        $("ai-keys-visible-count").textContent = String(list.length) + " of " + String(allKeys.length) + " keys";
+      }
       if (!list.length) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
@@ -7850,7 +8415,9 @@ ${sharedPwaScript}
         td.style.textAlign = "center";
         td.style.padding = "18px";
         td.style.color = "var(--text-muted)";
-        td.textContent = "No OpenRouter keys in pool yet. Upload a .txt file or paste keys above to autosave and verify with 0 credits.";
+        td.textContent = allKeys.length
+          ? "No keys match the active filter or search."
+          : "No OpenRouter keys in pool yet. Upload a .txt file or paste keys above to autosave and verify with 0 credits.";
         tr.append(td);
         tbody.append(tr);
         return;
@@ -7902,11 +8469,15 @@ ${sharedPwaScript}
         qMain.style.fontSize = "12.5px";
         qMain.style.color = "var(--text-secondary)";
         if (k.dailyRemaining !== null && k.dailyRemaining !== undefined) {
-          qMain.textContent = (k.isFreeTier ? "Free Tier · " : "Paid Tier · ") + String(k.dailyRemaining) + (k.dailyLimit ? ("/" + String(k.dailyLimit)) : "") + " free reqs left today";
+          qMain.textContent =
+            (k.isFreeTier ? "Free Tier · " : "Paid Tier · ") +
+            String(k.dailyRemaining) +
+            (k.dailyLimit ? ("/" + String(k.dailyLimit)) : "") +
+            " reqs left today (used " + String(k.dailyUsed ?? 0) + ")";
         } else if (k.limitRemaining !== null && k.limitRemaining !== undefined) {
           qMain.textContent = (k.isFreeTier ? "Free Tier · $" : "Paid Tier · $") + Number(k.limitRemaining).toFixed(4) + " limit left";
         } else {
-          qMain.textContent = k.isFreeTier ? "Free Tier (0-credit check ready)" : "Paid / Custom Limit";
+          qMain.textContent = k.isFreeTier ? "Free Tier (50/day cap · check ready)" : "Paid / Custom Limit";
         }
         const qSub = document.createElement("div");
         qSub.style.fontSize = "11.5px";
@@ -7929,7 +8500,7 @@ ${sharedPwaScript}
         btnTest.addEventListener("click", async () => {
           setButtonLoading(btnTest, true, "…");
           try {
-            const res = await api("/admin/api/ai-control/keys/test", { method: "POST", body: { id: k.id } });
+            const res = await api("/admin/api/ai-control/keys/test", { method: "POST", body: { id: k.id, mode: "zero_credit" } });
             const msg = (res.check && res.check.message) ? res.check.message : (res.ok ? "Key active (0 credits spent)" : "Key check failed");
             showToast(msg, res.check && res.check.status === "INVALID");
             await loadAiControlState();
@@ -7937,6 +8508,30 @@ ${sharedPwaScript}
             showToast(err.message || "Key test failed", true);
           } finally {
             setButtonLoading(btnTest, false, null, "Test (0 Cr)");
+          }
+        });
+
+        const btnLiveTest = document.createElement("button");
+        btnLiveTest.type = "button";
+        btnLiveTest.className = "btn-sm btn-ghost";
+        btnLiveTest.title = "Sends 1 tiny prompt (6 tokens) to verify live chat works with this key";
+        btnLiveTest.textContent = "Live Test";
+        btnLiveTest.addEventListener("click", async () => {
+          setButtonLoading(btnLiveTest, true, "…");
+          try {
+            const chosenModel = $("ctrl-preferred-model") ? ($("ctrl-preferred-model").value || undefined) : undefined;
+            const res = await api("/admin/api/ai-control/keys/test", {
+              method: "POST",
+              body: { id: k.id, mode: "live_chat", modelId: chosenModel }
+            });
+            const lp = res.liveProbe;
+            const msg = lp ? lp.message : ((res.check && res.check.message) || "Live test finished");
+            showToast(msg, lp ? !lp.ok : !res.ok);
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Live key test failed", true);
+          } finally {
+            setButtonLoading(btnLiveTest, false, null, "Live Test");
           }
         });
 
@@ -7967,7 +8562,7 @@ ${sharedPwaScript}
           }
         });
 
-        actWrap.append(btnTest, btnToggle, btnDel);
+        actWrap.append(btnTest, btnLiveTest, btnToggle, btnDel);
         tdAct.append(actWrap);
 
         tr.append(tdMain, tdStatus, tdQuota, tdAct);
@@ -8165,6 +8760,32 @@ ${sharedPwaScript}
           }
         });
 
+        const curCfg = (aiCtrlState && aiCtrlState.config) || {};
+        const isPinned = Boolean(curCfg.singleModelLock && curCfg.preferredModelId === m.modelId);
+        const pinBtn = document.createElement("button");
+        pinBtn.type = "button";
+        pinBtn.className = "btn-sm " + (isPinned ? "btn-primary" : "btn-ghost");
+        pinBtn.textContent = isPinned ? "Pinned ✓" : "Pin Model";
+        pinBtn.disabled = m.status === "EXPIRED_REMOVED";
+        pinBtn.addEventListener("click", async () => {
+          setButtonLoading(pinBtn, true, "…");
+          try {
+            await api("/admin/api/ai-control/settings", {
+              method: "POST",
+              body: {
+                preferredModelId: m.modelId,
+                singleModelLock: true
+              }
+            });
+            showToast("Pinned app-wide model: " + m.modelId, false);
+            await loadAiControlState();
+          } catch (err) {
+            showToast(err.message || "Could not pin model.", true);
+          } finally {
+            setButtonLoading(pinBtn, false, null, isPinned ? "Pinned ✓" : "Pin Model");
+          }
+        });
+
         const toggleBtn = document.createElement("button");
         toggleBtn.type = "button";
         toggleBtn.className = "btn-sm btn-ghost";
@@ -8185,7 +8806,7 @@ ${sharedPwaScript}
           }
         });
 
-        rowAct.append(testBtn, toggleBtn);
+        rowAct.append(testBtn, pinBtn, toggleBtn);
         tdAct.append(rowAct);
         tr.append(tdModel, tdContract, tdPrice, tdHealth, tdAct);
         tbody.append(tr);
@@ -8277,9 +8898,61 @@ ${sharedPwaScript}
       } catch {}
     }
 
-    ["ctrl-free-only", "ctrl-auto-select", "ctrl-free-router"].forEach((id) => {
+    [
+      "ctrl-free-only",
+      "ctrl-allow-paid-fallback",
+      "ctrl-text-only",
+      "ctrl-single-model-lock",
+      "ctrl-auto-select",
+      "ctrl-free-router",
+      "ctrl-response-cache",
+      "ctrl-auto-summarize"
+    ].forEach((id) => {
       if ($(id)) $(id).addEventListener("change", syncAiCtrlToggleBadges);
     });
+
+    if ($("ai-analytics-refresh-btn")) {
+      $("ai-analytics-refresh-btn").addEventListener("click", async function () {
+        setButtonLoading(this, true, "Refreshing…");
+        try {
+          const res = await api("/admin/api/ai-control/analytics");
+          if (res.analytics) renderAiSpendAnalytics(res.analytics);
+          showToast("Refreshed AI spending & optimization metrics", false);
+        } catch (err) {
+          showToast(err.message || "Could not refresh analytics", true);
+        } finally {
+          setButtonLoading(this, false, null, "Refresh Analytics");
+        }
+      });
+    }
+
+    if ($("ctrl-ack-alerts-btn")) {
+      $("ctrl-ack-alerts-btn").addEventListener("click", async function () {
+        setButtonLoading(this, true, "Updating…");
+        try {
+          const res = await api("/admin/api/ai-control/alerts/ack", { method: "POST", body: {} });
+          if (res.analytics) renderAiSpendAnalytics(res.analytics);
+          showToast("Acknowledged " + String(res.acknowledgedCount || 0) + " alert(s)", false);
+        } catch (err) {
+          showToast(err.message || "Could not acknowledge alerts", true);
+        } finally {
+          setButtonLoading(this, false, null, "Acknowledge Alerts");
+        }
+      });
+    }
+
+    document.querySelectorAll("[data-key-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        aiKeyFilter = btn.getAttribute("data-key-filter") || "all";
+        document.querySelectorAll("[data-key-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        if (aiCtrlState) renderAiKeyPool(aiCtrlState.keyPool || [], aiCtrlState.keySummary || null, aiCtrlState.config || {});
+      });
+    });
+    if ($("ai-keys-search")) {
+      $("ai-keys-search").addEventListener("input", () => {
+        if (aiCtrlState) renderAiKeyPool(aiCtrlState.keyPool || [], aiCtrlState.keySummary || null, aiCtrlState.config || {});
+      });
+    }
 
     document.querySelectorAll("[data-ai-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -8296,18 +8969,46 @@ ${sharedPwaScript}
         clearNotice("ai-ctrl-notice");
         setButtonLoading(this, true, "Saving…");
         try {
+          const freeOnlyMode = $("ctrl-free-only") ? $("ctrl-free-only").checked : true;
+          const allowPaidFallback = !freeOnlyMode && ($("ctrl-allow-paid-fallback") ? $("ctrl-allow-paid-fallback").checked : false);
+          const numOr = (id, fb) => {
+            const el = $(id);
+            if (!el) return fb;
+            const n = Number(el.value);
+            return Number.isFinite(n) ? n : fb;
+          };
           const res = await api("/admin/api/ai-control/settings", {
             method: "POST",
             body: {
-              freeOnlyMode: $("ctrl-free-only") ? $("ctrl-free-only").checked : true,
+              freeOnlyMode,
+              allowPaidFallback,
+              textOnlyMode: $("ctrl-text-only") ? $("ctrl-text-only").checked : true,
+              singleModelLock: $("ctrl-single-model-lock") ? $("ctrl-single-model-lock").checked : false,
               autoSelectEnabled: $("ctrl-auto-select") ? $("ctrl-auto-select").checked : true,
               useOpenRouterFreeRouter: $("ctrl-free-router") ? $("ctrl-free-router").checked : true,
-              testFrequencyMinutes: Number($("ctrl-test-freq") ? $("ctrl-test-freq").value : 360) || 360,
-              maxTestsPerCycle: Number($("ctrl-max-probes") ? $("ctrl-max-probes").value : 3) || 3,
+              responseCacheEnabled: $("ctrl-response-cache") ? $("ctrl-response-cache").checked : true,
+              autoSummarizeEnabled: $("ctrl-auto-summarize") ? $("ctrl-auto-summarize").checked : true,
+              summarizeEveryMessages: numOr("ctrl-summarize-every", 14),
+              maxInputTokensPerRequest: numOr("ctrl-max-in-tokens", 6000),
+              maxOutputTokensDefault: numOr("ctrl-max-out-tokens", 600),
+              globalDailyBudgetUsd: numOr("ctrl-daily-usd", 0.5),
+              globalMonthlyBudgetUsd: numOr("ctrl-monthly-usd", 5.0),
+              globalDailyRequestCap: numOr("ctrl-daily-req-cap", 2500),
+              perUserDailyRequestCap: numOr("ctrl-user-req-cap", 150),
+              perUserDailyBudgetUsd: numOr("ctrl-user-usd", 0.15),
+              testFrequencyMinutes: Number($("ctrl-test-freq") ? $("ctrl-test-freq").value : 1440) || 1440,
+              maxTestsPerCycle: Number($("ctrl-max-probes") ? $("ctrl-max-probes").value : 1) || 1,
               preferredModelId: $("ctrl-preferred-model") ? ($("ctrl-preferred-model").value || null) : null
             }
           });
-          notice("ai-ctrl-notice", "Saved AI Control Center settings (Free-Only: " + (res.config.freeOnlyMode ? "ON" : "OFF") + ").", false);
+          notice(
+            "ai-ctrl-notice",
+            "Saved AI Control settings (Free-Only: " + (res.config.freeOnlyMode ? "ON" : "OFF") +
+              " · Paid Fallback: " + (res.config.allowPaidFallback ? "ON" : "OFF") +
+              " · Cache: " + (res.config.responseCacheEnabled ? "ON" : "OFF") +
+              (res.config.singleModelLock && res.config.preferredModelId ? (" · Locked: " + res.config.preferredModelId) : "") + ").",
+            false
+          );
           showToast("Saved AI Control Center settings", false);
           await loadAiControlState();
         } catch (err) {

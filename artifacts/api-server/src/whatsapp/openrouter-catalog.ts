@@ -741,6 +741,7 @@ export async function syncOpenRouterCatalog(
       }
 
       await saveAiControlConfig(pool, { lastCatalogSyncAt: syncedAt });
+      invalidateRegistryModelsCache();
 
       return {
         ok: true,
@@ -784,6 +785,12 @@ export async function syncOpenRouterCatalog(
   return catalogSyncInFlight;
 }
 
+let registryCache: { rows: OpenRouterRegistryRecord[]; loadedAt: number } | null = null;
+
+export function invalidateRegistryModelsCache(): void {
+  registryCache = null;
+}
+
 export async function listRegistryModels(
   pool: Pool,
   filters?: {
@@ -795,53 +802,58 @@ export async function listRegistryModels(
     search?: string;
   }
 ): Promise<OpenRouterRegistryRecord[]> {
-  const where: string[] = [];
-  const params: unknown[] = [];
-
-  if (filters?.onlyFreeVerified) {
-    where.push(`free_verified = true`);
-  }
-  if (filters?.excludeRemoved) {
-    where.push(`status <> 'EXPIRED_REMOVED'`);
-  }
-  if (filters?.status && filters.status !== 'all') {
-    params.push(filters.status);
-    where.push(`status = $${params.length}`);
-  }
-  if (filters?.contract && filters.contract !== 'all') {
-    params.push(filters.contract);
-    where.push(`api_contract = $${params.length}`);
-  }
-  if (filters?.task && filters.task !== 'all') {
-    params.push(JSON.stringify([filters.task]));
-    where.push(`task_capabilities @> $${params.length}::jsonb`);
-  }
-  if (filters?.search && filters.search.trim()) {
-    params.push(`%${filters.search.trim().toLowerCase()}%`);
-    where.push(`(LOWER(model_id) LIKE $${params.length} OR LOWER(display_name) LIKE $${params.length})`);
+  const now = Date.now();
+  let allRows: OpenRouterRegistryRecord[];
+  if (registryCache && now - registryCache.loadedAt < 15_000) {
+    allRows = registryCache.rows;
+  } else {
+    const res = await pool
+      .query<Record<string, unknown>>(
+        `SELECT *
+         FROM openrouter_model_registry
+         ORDER BY
+           CASE WHEN status = 'HEALTHY' THEN 0 WHEN status = 'AVAILABLE' THEN 1 WHEN status IN ('DEGRADED','RATE_LIMITED') THEN 2 ELSE 3 END,
+           preferred_rank ASC NULLS LAST,
+           fallback_priority ASC,
+           is_initial_candidate DESC,
+           last_latency_ms ASC NULLS LAST,
+           model_id ASC`
+      )
+      .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+    allRows = res.rows.map(mapRegistryRow);
+    registryCache = { rows: allRows, loadedAt: now };
   }
 
-  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-  const res = await pool
-    .query<Record<string, unknown>>(
-      `SELECT *
-       FROM openrouter_model_registry
-       ${whereSql}
-       ORDER BY
-         CASE WHEN status = 'HEALTHY' THEN 0 WHEN status = 'AVAILABLE' THEN 1 WHEN status IN ('DEGRADED','RATE_LIMITED') THEN 2 ELSE 3 END,
-         preferred_rank ASC NULLS LAST,
-         fallback_priority ASC,
-         is_initial_candidate DESC,
-         last_latency_ms ASC NULLS LAST,
-         model_id ASC`,
-      params
-    )
-    .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
+  if (
+    !filters ||
+    (!filters.onlyFreeVerified &&
+      !filters.excludeRemoved &&
+      (!filters.status || filters.status === 'all') &&
+      (!filters.contract || filters.contract === 'all') &&
+      (!filters.task || filters.task === 'all') &&
+      (!filters.search || !filters.search.trim()))
+  ) {
+    return allRows;
+  }
 
-  return res.rows.map(mapRegistryRow);
+  const q = filters.search?.trim().toLowerCase() || '';
+  return allRows.filter((m) => {
+    if (filters.onlyFreeVerified && !m.freeVerified) return false;
+    if (filters.excludeRemoved && m.status === 'EXPIRED_REMOVED') return false;
+    if (filters.status && filters.status !== 'all' && m.status !== filters.status) return false;
+    if (filters.contract && filters.contract !== 'all' && m.apiContract !== filters.contract) return false;
+    if (filters.task && filters.task !== 'all' && !m.taskCapabilities.includes(filters.task as AiTaskType)) return false;
+    if (q && !m.modelId.toLowerCase().includes(q) && !m.displayName.toLowerCase().includes(q)) return false;
+    return true;
+  });
 }
 
 export async function getRegistryModel(pool: Pool, modelId: string): Promise<OpenRouterRegistryRecord | null> {
+  const cached = registryCache && Date.now() - registryCache.loadedAt < 15_000 ? registryCache.rows : null;
+  if (cached) {
+    const hit = cached.find((m) => m.modelId === modelId);
+    if (hit) return hit;
+  }
   const res = await pool
     .query<Record<string, unknown>>(`SELECT * FROM openrouter_model_registry WHERE model_id = $1 LIMIT 1`, [modelId])
     .catch(() => ({ rows: [] as Array<Record<string, unknown>> }));
@@ -886,6 +898,7 @@ export async function updateRegistryModelAdminConfig(
      RETURNING *`,
     [adminEnabled, preferredRank, fallbackPriority, nextStatus, modelId]
   );
+  invalidateRegistryModelsCache();
 
   await insertAuditEvent(pool, 'ADMIN_CONFIG_UPDATED', modelId, `Admin updated ${modelId}: enabled=${adminEnabled}, prefRank=${preferredRank ?? 'none'}, fallback=${fallbackPriority}`, {
     adminEnabled,

@@ -3,16 +3,20 @@ import type { Pool } from 'pg';
 import { logger } from '../lib/logger.js';
 import { resolvePublicAppUrl } from './neon-auth-state.js';
 import {
+  estimateModelUsdCost,
+  evaluateAiBudgetGate,
   fetchOpenRouterKeyQuota,
   getAiControlConfig,
   isRpmHeadroomTight,
   recheckAllKeysDue24h,
+  recordAiUsageTelemetry,
   recordOpenRouterCall,
   resolveOpenRouterApiKeys,
   saveAiControlConfig,
 } from './openrouter-quota.js';
 import {
   getRegistryModel,
+  invalidateRegistryModelsCache,
   listRegistryModels,
   syncOpenRouterCatalog,
   verifySingleModelAgainstOpenRouterCatalog,
@@ -191,7 +195,7 @@ export async function runSingleModelTest(
   }
 
   const controlCfg = await getAiControlConfig(pool);
-  if (controlCfg.freeOnlyMode && !model.freeVerified) {
+  if ((controlCfg.freeOnlyMode || !controlCfg.allowPaidFallback) && !model.freeVerified) {
     return {
       ok: false,
       skipped: true,
@@ -201,7 +205,30 @@ export async function runSingleModelTest(
       status: model.status === 'NO_LONGER_FREE' ? 'NO_LONGER_FREE' : 'UNSUPPORTED',
       httpStatus: null,
       latencyMs: 0,
-      errorReason: `Blocked by FREE ONLY mode (${model.freeVerificationNote || 'pricing is not verified free'}).`,
+      errorReason: controlCfg.freeOnlyMode
+        ? `Blocked by FREE ONLY mode (${model.freeVerificationNote || 'pricing is not verified free'}).`
+        : 'Blocked: paid model probes require Paid Fallback to be enabled.',
+    };
+  }
+
+  const budgetGate = await evaluateAiBudgetGate(pool, {
+    feature: 'probe',
+    modelId: model.modelId,
+    isFreeRequest: Boolean(model.freeVerified),
+    estimatedInputTokens: 20,
+  });
+  if (!budgetGate.allowed && !options?.forceBypassQuota) {
+    return {
+      ok: false,
+      skipped: true,
+      quotaBlocked: true,
+      modelId: model.modelId,
+      testCategory: model.apiContract,
+      endpointUsed: 'policy:budget_guard',
+      status: model.status,
+      httpStatus: 429,
+      latencyMs: 0,
+      errorReason: budgetGate.reason || 'Probe paused by spending controller.',
     };
   }
 
@@ -458,6 +485,19 @@ export async function runSingleModelTest(
         latencyMs,
         errorReason: reasonStr,
       };
+      void recordAiUsageTelemetry(pool, {
+        userId: null,
+        modelId: model.modelId,
+        feature: 'probe',
+        promptTokens: 0,
+        completionTokens: 0,
+        estimatedCostUsd: 0,
+        isFree: Boolean(model.freeVerified),
+        apiKey: activeKeyUsed,
+        status: 'error',
+        latencyMs,
+        errorReason: reasonStr,
+      });
       await logTestHistory(pool, model, result, triggeredBy);
       return result;
     }
@@ -551,6 +591,25 @@ export async function runSingleModelTest(
         )
         .catch(() => {});
 
+      const probeEstUsd = estimateModelUsdCost({
+        pricingJson: model.pricingJson,
+        promptTokens: 16,
+        completionTokens: 8,
+        isFree: Boolean(model.freeVerified),
+      });
+      void recordAiUsageTelemetry(pool, {
+        userId: null,
+        modelId: model.modelId,
+        feature: 'probe',
+        promptTokens: 16,
+        completionTokens: 8,
+        estimatedCostUsd: probeEstUsd,
+        isFree: Boolean(model.freeVerified),
+        apiKey: activeKeyUsed,
+        status: 'ok',
+        latencyMs,
+      });
+
       result = {
         ok: true,
         modelId: model.modelId,
@@ -594,6 +653,7 @@ export async function runSingleModelTest(
     }
 
     await logTestHistory(pool, model, result, triggeredBy);
+    invalidateRegistryModelsCache();
     return result;
   } catch (err) {
     const latencyMs = Date.now() - startedAt;
@@ -628,6 +688,7 @@ export async function runSingleModelTest(
       errorReason: msg,
     };
     await logTestHistory(pool, model, result, triggeredBy);
+    invalidateRegistryModelsCache();
     return result;
   }
 }
@@ -675,7 +736,7 @@ export async function runDueHealthChecks(
     }
 
     const isBackground = triggeredBy !== 'manual' && triggeredBy !== 'manual_admin';
-    if (isBackground && quota.dailyRemaining !== null && quota.dailyRemaining <= 10) {
+    if (isBackground && quota.dailyRemaining !== null && quota.dailyRemaining <= 15) {
       return {
         ok: true,
         ranCount: 0,
@@ -697,6 +758,12 @@ export async function runDueHealthChecks(
       .filter((m) => {
         if (!m.adminEnabled) return false;
         if (m.status === 'DISABLED_BY_ADMIN' || m.status === 'EXPIRED_REMOVED' || m.status === 'NO_LONGER_FREE' || m.status === 'UNSUPPORTED') {
+          return false;
+        }
+        if (cfg.textOnlyMode && m.apiContract !== 'chat' && m.apiContract !== 'router') {
+          return false;
+        }
+        if (cfg.singleModelLock && cfg.preferredModelId && m.modelId.toLowerCase() !== cfg.preferredModelId.toLowerCase()) {
           return false;
         }
         if (m.cooldownUntil && Date.parse(m.cooldownUntil) > nowMs) return false;
@@ -809,11 +876,12 @@ async function runSchedulerTick(pool: Pool, initialBoot = false): Promise<void> 
 
     await fetchOpenRouterKeyQuota(pool, false);
 
-    // Conserve daily chat quota: only run a background probe if scheduled AND (on initial boot only when 0 healthy chat models exist)
+    // Conserve daily chat quota: passive telemetry from live replies already marks models HEALTHY,
+    // so background probes only run if zero healthy chat models exist in registry.
     const lastTestMs = cfg.lastTestCycleAt ? Date.parse(cfg.lastTestCycleAt) : 0;
     const intervalElapsed = !Number.isFinite(lastTestMs) || now - lastTestMs >= cfg.testFrequencyMinutes * 60_000;
     let shouldRunProbe = cfg.autoSelectEnabled && intervalElapsed;
-    if (shouldRunProbe && initialBoot) {
+    if (shouldRunProbe) {
       const healthyChat = await listRegistryModels(pool, { onlyFreeVerified: cfg.freeOnlyMode, status: 'HEALTHY', contract: 'chat' }).catch(() => []);
       if (healthyChat.length > 0) {
         shouldRunProbe = false;
