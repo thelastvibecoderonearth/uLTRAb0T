@@ -6,16 +6,19 @@
 > Every **Worker HTTP route, WebSocket event, Neon SQL table/column, Baileys command, and auth fix** documented below is verified directly against the live worker codebase in this repository.
 > Copy-paste the **Vercel Auth Fixes, Corrected API Route Handlers, Neon Schema Updates, and UI Upgrade Spec** below into your Vercel Next.js repo so both apps are 100% synchronized.
 
+> **Authoritative Companion Guide**: See **[`vercel.md`](./vercel.md)** for the full **Worker Intelligence Center**, **7-Stage Health Contract**, **SSRF-Safe Dynamic URL Resolution**, **Phonebook Contact Import Component**, and **AI Memory PDF Proxy Routes**.
+
 ---
 
 ## 1. What Was Fixed & Upgraded in Worker v3.0.0 (Synced State)
 
-1. **WhatsApp Worker Always-On + Zero-Conflict Rolling Deploys (`worker-lease.ts`, `session-manager.ts`)**:
-   - Coordinates multi-replica handoffs via Neon `worker_leader_lease` so new deployments take over cleanly without `440 connectionReplaced` kicks.
-   - Runs 30s watchdog sweeps, 2m presence checks, 3m fleet keep-alive + `/health?keepalive=1` self-ping, and `POST /internal/whatsapp/channel/ensure` recovery.
-2. **Always-Reply AI + First-Message Learning + 0.5s Live Hacker Typing (`ai-router.ts`, `session-manager.ts`, `behavior-store.ts`)**:
-   - **Always replies** to eligible messages (`smartSilence: false`), analyzing each contact's very first message immediately (`name`, `likes`, `dislikes`, `facts`, `ask`, `style`) so replies feel genuinely human from message #1.
-   - Sends `composing` presence (~0.5s) and streams **live word-by-word edits** (`liveTypingStream: true`) when sending multi-word replies.
+1. **WhatsApp Worker Always-On + PostgreSQL Leader Lease (`worker-lease.ts`, `session-manager.ts`)**:
+   - Coordinates multi-replica handoffs via PostgreSQL server-time `worker_leader_lease` + monotonic `fencingToken` so new deployments take over cleanly without `440 connectionReplaced` kicks.
+   - Exposes 7 differentiated operational stages on `/health` and `GET /internal/worker/health`, plus 30s watchdog sweeps, 2m presence checks, 3m fleet keep-alive, and `POST /internal/whatsapp/channel/ensure` recovery.
+2. **Always-Reply AI, Immediate Typing Indicator & Zero-Stress Auto Contact Sync (`ai-router.ts`, `session-manager.ts`, `memory-pdf-service.ts`)**:
+   - **Immediate WhatsApp typing indicator**: Sends `composing` presence right when inbound AI replies begin thinking (with a 4s refresh heartbeat and guaranteed `paused` cleanup), plus live edits on DMs.
+   - **Automatic WhatsApp contact syncing**: Captures and batch-syncs contacts, chat names, group members, and `@lid` <-> `+phone` pairs automatically on `connection.open`, `messaging-history.set`, `chats.upsert`, `group-participants.update`, and `messages.upsert` (no manual import stress).
+   - **Idle AI Memory PDF Archiving**: When the worker is idle, learned contact facts, preferences, mood baselines, and highlights are consolidated into searchable `%PDF-1.4` dossiers (`bot_memory_pdfs` + `bot_knowledge_chunks`) using **0 OpenRouter tokens**.
 3. **Anti-Delete Messages & Media Vault (`session-manager.ts`, `vault-service.ts`, `user-settings.ts`, `feature-flags.ts`)**:
    - Caches recent messages and eligible media in memory (`rememberAntiDeleteMessage`) and forwards deleted messages/media (`protocolMessage REVOKE`) to the owner's self-chat AND persists them in `whatsapp_deleted_messages` so users can also view/download recovered items in the UI (`POST /internal/whatsapp/anti-delete/list`).
 4. **Per-User Status Auto-View, Emoji Reactions & History (`status-service.ts`)**:
@@ -347,22 +350,25 @@ In your client submit handler:
 
 ---
 
-## 3. Complete Verified Worker Endpoints (`36` Internal Routes + WebSockets + Health)
+## 3. Complete Verified Worker Endpoints (`40` WhatsApp + `3` Worker Intel + WebSockets + Health)
 
 Every route on the Worker lives under the exact paths below (verified directly against `artifacts/api-server/src/whatsapp/index.ts`).
 
-### Public, Health & Admin Console Routes
+### Public, Health, Intelligence & Admin Console Routes
 | Method & Path | Auth | Purpose |
 | :--- | :--- | :--- |
-| `GET` / `HEAD /health` | Public | Verifies Neon (`SELECT 1`), returns `{ ok, service, version: "3.0.0", instanceId, leaderLeaseActive, alwaysOnline, database, activeSessions, connectedSessions, uptimeSec, keepAliveTriggered, keepAlive, capabilities, featureFlags }`. Supports `?keepalive=1` (debounced 60s). |
+| `GET` / `HEAD /health` | Public | Verifies Neon (`SELECT 1`), returns `{ ok, service, version: "3.0.0", instanceId, leaderLeaseActive, stateStages, sessions, lease, queues, messageProcessing, memory, alwaysOnline, database, capabilities, featureFlags }`. Supports `?keepalive=1`. |
 | `GET` / `HEAD /healthz` & `/readyz` | Public | Fast readiness probe returning `{ ok: true, service, alwaysOnline, database, uptimeSec }`. |
+| `GET /internal/worker/manifest` | HMAC (`ts.`) | Signed route manifest, capability map & Vercel contract metadata. |
+| `GET /internal/worker/health` | HMAC (`ts.`) | Signed full 7-stage telemetry, lease fencing token, queues, memory & WS stats. |
+| `POST /internal/worker/diagnostics` | HMAC (`ts.body`) | Non-destructive worker diagnostic checks, lease state & sanitized recent logs. |
 | `GET /login` | Public | Worker Admin Console PIN sign-in UI (supports 25-day auto-login & iframe fallback). |
 | `GET /` | Admin Session | Worker Operations Console (redirects `302` to `/login` when unauthenticated). |
 | `GET /admin/ws` | Admin Session (WS) | Real-time RFC 6455 WebSocket stream for the Worker Admin Console. |
 | `GET /internal/ws` | HMAC Query/Headers (WS) | Real-time RFC 6455 WebSocket stream scoped strictly to `userId` (and optional `sessionId`). |
-| `GET /manifest.webmanifest`, `/service-worker.js`, `/pwa-*.png`, `/apple-touch-icon.png`, `/icon.svg` | Public | PWA manifest, offline shell service worker, and icons. |
+| `GET /manifest.webmanifest`, `/service-worker.js`, `/pwa-*.png`, `/apple-touch-icon.png`, `/icon.svg` | Public | PWA manifest, offline shell service worker (`ultimate-bot-shell-v7`), and icons. |
 
-### Complete List of 36 Authenticated Worker Bridge Routes (`POST /internal/whatsapp/*`)
+### Complete List of 40 Authenticated Worker Bridge Routes (`POST /internal/whatsapp/*`)
 Every route requires `Content-Type: application/json`, `X-Worker-Timestamp`, `X-Worker-Signature`, active `userId`, and (when `sessionId` is required/supplied) `verifyOwnership(userId, sessionId)`:
 
 #### A. Session Lifecycle, Always-On & Diagnostics
@@ -391,21 +397,25 @@ Every route requires `Content-Type: application/json`, `X-Worker-Timestamp`, `X-
 21. `POST /internal/whatsapp/group/metadata` — `{ userId, sessionId, groupJid }`
 22. `POST /internal/whatsapp/action` — `{ userId, sessionId, remoteJid, action, payload }` (24 MB limit)
 
-#### C. Platform Modules (Contacts, Status Viewer & Reactions, View-Once Vault, Anti-Delete, Settings, Schedules & Retries)
-23. `POST /internal/whatsapp/contacts/list` — `{ userId, search?, statusWatchMode?: "default"|"watch"|"exclude", resolutionStatus?: "resolved"|"unresolved_lid"|"group", includeGroups?, limit?, offset? }`
+#### C. Contacts, AI Memory PDFs, Status Viewer, Vaults & Settings
+23. `POST /internal/whatsapp/contacts/list` — `{ userId, search?, statusWatchMode?: "default"|"watch"|"exclude", resolutionStatus?: "resolved"|"unresolved_lid"|"group", includeGroups?, limit?, offset? }` (auto-synced from WhatsApp!)
 24. `POST /internal/whatsapp/contacts/sync` — `{ userId, sessionId }`
 25. `POST /internal/whatsapp/contacts/update` — `{ userId, sessionId?, idOrJid, statusWatchMode?: "default"|"watch"|"exclude", customNotes?, displayName? }`
-26. `POST /internal/whatsapp/statuses/list` — `{ userId, mediaType?: "text"|"image"|"video"|"audio", contactQuery?, includeExpired?, limit?, offset? }`
-27. `POST /internal/whatsapp/statuses/download` — `{ userId, sessionId, statusId }`
-28. `POST /internal/whatsapp/statuses/preferences` — `{ userId, action?: "get"|"update", enabled?, autoViewStatus?, autoReactStatus?, statusReactionEmojis?, statusReactionMode?: "single"|"rotate"|"random", monitorMode?: "all"|"selected"|"exclude", autoDownloadToOwner?, notifyOnStatus?, filterImages?, filterVideos?, filterTexts?, watchedJids?, excludedJids? }`
-29. `POST /internal/whatsapp/statuses/react` — `{ userId, sessionId, statusId, emoji }` (send manual emoji reaction to a contact's 24h status & log to `whatsapp_status_reactions`)
-30. `POST /internal/whatsapp/statuses/reactions` — `{ userId, limit?, offset? }` (list user's automatic & manual status reactions)
-31. `POST /internal/whatsapp/view-once/list` — `{ userId, limit?, offset?, includeMedia?: true }` (returns captured view-once photos, videos, and audio with `mediaDataUrl` when ≤3.5 MB)
-32. `POST /internal/whatsapp/view-once/save` — `{ userId, sessionId, itemId }` (forwards captured view-once media to the user's WhatsApp self-chat)
-33. `POST /internal/whatsapp/anti-delete/list` — `{ userId, limit?, offset?, includeMedia?: true }` (returns recovered deleted messages & media)
-34. `POST /internal/whatsapp/settings` — `{ userId, action?: "get"|"update", scope?: "global", commandPrefix?, botMode?: "public"|"private", menuStyle?: 1|2, ownerName?, aiEnabled?, autoReplyEnabled?, aiModel?, language?, responseStyle?, flirtLevel?, personaGender?, personaAge?, personaVibe?, memoryEnabled?, groupManagementEnabled?, welcomeEnabled?, welcomeMessage?, goodbyeEnabled?, goodbyeMessage?, antiLinkEnabled?, antiSpamEnabled?, antiDeleteEnabled?, viewOnceEnabled?, viewOnceAutoSave?, maxWarnings?, statusViewerEnabled?, mediaToolsEnabled?, schedulingEnabled?, utilitiesEnabled? }`
-35. `POST /internal/whatsapp/schedules` — `{ userId, action?: "list"|"create"|"cancel", sessionId?, to?, content?, sendAt?, recurrence?, id?, status?, limit? }`
-36. `POST /internal/whatsapp/retries` — `{ userId, action?: "list"|"retry"|"cancel", id? }`
+26. `POST /internal/whatsapp/contacts/import` — `{ userId, sessionId?, defaultCountryCode?, contacts: Array<{ name?, phone, customNotes?, statusWatchMode? }> }` *(optional phonebook / `.vcf` / `.csv` import)*
+27. `POST /internal/whatsapp/memory/list` — `{ userId, limit? }` -> `{ ok, pdfs, workerBusy }` (idle-consolidated contact AI memory PDFs)
+28. `POST /internal/whatsapp/memory/consolidate` — `{ userId, force?, limit? }` (skips while worker is busy unless `force: true`)
+29. `POST /internal/whatsapp/memory/pdf` — `{ userId, id }` -> `{ ok, id, title, contactName, remoteJid, factsCount, byteSize, lastConsolidatedAt, pdfBase64 }`
+30. `POST /internal/whatsapp/statuses/list` — `{ userId, mediaType?: "text"|"image"|"video"|"audio", contactQuery?, includeExpired?, limit?, offset? }`
+31. `POST /internal/whatsapp/statuses/download` — `{ userId, sessionId, statusId }`
+32. `POST /internal/whatsapp/statuses/preferences` — `{ userId, action?: "get"|"update", enabled?, autoViewStatus?, autoReactStatus?, statusReactionEmojis?, statusReactionMode?: "single"|"rotate"|"random", monitorMode?: "all"|"selected"|"exclude", autoDownloadToOwner?, notifyOnStatus?, filterImages?, filterVideos?, filterTexts?, watchedJids?, excludedJids? }`
+33. `POST /internal/whatsapp/statuses/react` — `{ userId, sessionId, statusId, emoji }`
+34. `POST /internal/whatsapp/statuses/reactions` — `{ userId, limit?, offset? }`
+35. `POST /internal/whatsapp/view-once/list` — `{ userId, limit?, offset?, includeMedia?: true }`
+36. `POST /internal/whatsapp/view-once/save` — `{ userId, sessionId, itemId }`
+37. `POST /internal/whatsapp/anti-delete/list` — `{ userId, limit?, offset?, includeMedia?: true }`
+38. `POST /internal/whatsapp/settings` — `{ userId, action?: "get"|"update", scope?: "global", ... }`
+39. `POST /internal/whatsapp/schedules` — `{ userId, action?: "list"|"create"|"cancel", sessionId?, to?, content?, sendAt?, recurrence?, id?, status?, limit? }`
+40. `POST /internal/whatsapp/retries` — `{ userId, action?: "list"|"retry"|"cancel", id? }`
 
 ---
 
@@ -676,6 +686,27 @@ CREATE TABLE IF NOT EXISTS admin_device_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_admin_device_sessions_expires ON admin_device_sessions (expires_at DESC);
 ALTER TABLE bot_failed_messages ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+-- 9. Idle-Consolidated AI Contact Memory PDFs
+CREATE TABLE IF NOT EXISTS bot_memory_pdfs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  session_id TEXT,
+  remote_jid TEXT NOT NULL,
+  contact_name TEXT,
+  title TEXT NOT NULL,
+  facts_count INTEGER NOT NULL DEFAULT 0,
+  byte_size INTEGER NOT NULL DEFAULT 0,
+  content_hash TEXT NOT NULL,
+  content_text TEXT NOT NULL,
+  pdf_b64 TEXT NOT NULL,
+  knowledge_doc_id TEXT,
+  last_consolidated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (user_id, remote_jid)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_memory_pdfs_user_updated ON bot_memory_pdfs (user_id, updated_at DESC);
 ```
 
 ### Drizzle ORM `botUserSettings` Definition (`db/schema.ts`)
@@ -821,7 +852,10 @@ Always read `user` from `await getCurrentUser(req)` (never trust a client-passed
 | `app/api/whatsapp/channel/ensure/route.ts` | `GET`, `POST` | `POST /internal/whatsapp/channel/ensure` |
 | `app/api/whatsapp/send/route.ts` | `POST` | `POST /internal/whatsapp/send` (or `send-media` / `poll` / `react`) |
 | `app/api/whatsapp/ws-token/route.ts` | `GET` | Mints 60s signed `wss://.../internal/ws?...` URL |
-| `app/api/whatsapp/contacts/route.ts` | `GET`, `POST`, `PATCH` | `contacts/list`, `contacts/sync`, `contacts/update` |
+| `app/api/whatsapp/contacts/route.ts` | `GET`, `POST`, `PATCH` | `contacts/list`, `contacts/sync`, `contacts/update` *(auto-synced by worker)* |
+| `app/api/whatsapp/contacts/import/route.ts` | `POST` | `POST /internal/whatsapp/contacts/import` *(optional phonebook / `.vcf` / `.csv`)* |
+| `app/api/whatsapp/memory/route.ts` | `GET`, `POST` | `POST /internal/whatsapp/memory/list`, `POST /internal/whatsapp/memory/consolidate` |
+| `app/api/whatsapp/memory/[id]/pdf/route.ts` | `GET` | `POST /internal/whatsapp/memory/pdf` (streams `application/pdf`) |
 | `app/api/whatsapp/statuses/route.ts` | `GET`, `POST`, `PATCH` | `statuses/list`, `statuses/download`, `statuses/preferences`, `statuses/react`, `statuses/reactions` |
 | `app/api/whatsapp/view-once/route.ts` | `GET`, `POST` | `POST /internal/whatsapp/view-once/list`, `POST /internal/whatsapp/view-once/save` |
 | `app/api/whatsapp/anti-delete/route.ts` | `GET` | `POST /internal/whatsapp/anti-delete/list` |
@@ -829,6 +863,7 @@ Always read `user` from `await getCurrentUser(req)` (never trust a client-passed
 | `app/api/whatsapp/schedules/route.ts` | `GET`, `POST`, `DELETE` | `POST /internal/whatsapp/schedules` (`list` / `create` / `cancel`) |
 | `app/api/whatsapp/retries/route.ts` | `GET`, `POST`, `DELETE` | `POST /internal/whatsapp/retries` (`list` / `retry` / `cancel`) |
 | `app/api/whatsapp/diagnostics/route.ts` | `GET` | `POST /internal/whatsapp/diagnostics` |
+| `app/api/admin/worker-intel/*` | `GET`, `POST` | `/internal/worker/manifest`, `/internal/worker/health`, `/internal/worker/diagnostics` (see [`vercel.md`](./vercel.md)) |
 | `app/api/cron/whatsapp-keepalive/route.ts` | `GET` | `GET /health?keepalive=1` + `POST /internal/whatsapp/ping` (fleet keep-alive) |
 
 ### 6.3 Example Route Fixes (`connect`, `status`, `settings`, `channel/ensure`, `ws-token`)

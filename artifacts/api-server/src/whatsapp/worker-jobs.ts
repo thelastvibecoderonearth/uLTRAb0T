@@ -498,13 +498,32 @@ async function executeWorkerJob(
   }
 }
 
-export function startJobPoller(pool: Pool, manager: WhatsAppSessionManager): { stop: () => void } {
+let jobPollerTelemetry = {
+  running: false,
+  lastPollAt: null as string | null,
+  lastJobAt: null as string | null,
+  jobsExecuted: 0,
+  jobsFailed: 0,
+};
+
+export function getJobPollerTelemetry() {
+  return { ...jobPollerTelemetry };
+}
+
+export function startJobPoller(
+  pool: Pool,
+  manager: WhatsAppSessionManager,
+  options?: { isLeader?: () => boolean }
+): { stop: () => void } {
   let polling = false;
   let stopped = false;
+  const isLeader = options?.isLeader ?? (() => true);
+  jobPollerTelemetry.running = true;
 
   const pollOnce = async () => {
-    if (stopped || polling) return;
+    if (stopped || polling || !isLeader()) return;
     polling = true;
+    jobPollerTelemetry.lastPollAt = new Date().toISOString();
     const client = await pool.connect().catch(() => null);
     if (!client) {
       polling = false;
@@ -547,7 +566,15 @@ export function startJobPoller(pool: Pool, manager: WhatsAppSessionManager): { s
     }
 
     for (const job of claimed) {
-      void executeWorkerJob(pool, manager, job);
+      if (stopped || !isLeader()) break;
+      jobPollerTelemetry.lastJobAt = new Date().toISOString();
+      void executeWorkerJob(pool, manager, job)
+        .then(() => {
+          jobPollerTelemetry.jobsExecuted += 1;
+        })
+        .catch(() => {
+          jobPollerTelemetry.jobsFailed += 1;
+        });
     }
   };
 
@@ -560,6 +587,7 @@ export function startJobPoller(pool: Pool, manager: WhatsAppSessionManager): { s
   return {
     stop: () => {
       stopped = true;
+      jobPollerTelemetry.running = false;
       clearInterval(timer);
     },
   };

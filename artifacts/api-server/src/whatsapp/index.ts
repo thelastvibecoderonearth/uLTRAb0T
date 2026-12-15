@@ -12,20 +12,23 @@ import {
 import { getGlobalFeatureFlags } from './feature-flags.js';
 import { startAiSelfHealingLoop, stopAiSelfHealingLoop, syncEnvAiProviders } from './ai-router.js';
 import { normalizeWhatsAppPhone, WhatsAppSessionManager } from './session-manager.js';
-import { startJobPoller } from './worker-jobs.js';
-import { recordWorkerActivity } from './worker-activity.js';
+import { getJobPollerTelemetry, startJobPoller } from './worker-jobs.js';
+import { getWorkerActivitySnapshot, recordWorkerActivity } from './worker-activity.js';
 import { hasAdminSessionAsync, loadPersistedAdminSessions } from './admin-auth.js';
 import { handleAdminApiRequest } from './admin-api.js';
 import { adminPage, appIconSvg, loginPage, pwaManifest, securityHeaders, serviceWorkerScript } from './admin-page.js';
 import { getPwaIcons } from './pwa-icons.js';
 import { WORKER_CAPABILITIES, WORKER_VERSION } from './worker-meta.js';
+import { buildWorkerManifestPayload } from './worker-manifest.js';
 import { ensureBehaviorTables } from './behavior-store.js';
 import { ensurePlatformTables } from './platform-schema.js';
 import {
+  importPhoneContacts,
   listUserContacts,
   resolveOutboundTarget,
   updateContactPreferences,
   type IdentityResolutionStatus,
+  type PhoneContactImportInput,
   type StatusWatchMode,
 } from './identity-resolver.js';
 import {
@@ -43,13 +46,20 @@ import {
   updateUserBotSettings,
 } from './user-settings.js';
 import { listDeletedMessages, listViewOnceItems } from './vault-service.js';
-import { getWsStats, handleWorkerWebSocketUpgrade, publishWorkerEvent } from './ws-hub.js';
+import { getWsStats, handleWorkerWebSocketUpgrade, publishWorkerEvent, stopWsHub } from './ws-hub.js';
 import {
   acquireOrRenewWorkerLease,
-  forceClaimWorkerLease,
   getWorkerInstanceId,
+  getWorkerLeaseOwner,
   releaseWorkerLease,
 } from './worker-lease.js';
+import {
+  getMemoryPdfById,
+  listMemoryPdfs,
+  runIdleMemoryPdfConsolidation,
+  startIdleMemoryPdfLoop,
+  stopIdleMemoryPdfLoop,
+} from './memory-pdf-service.js';
 
 const { Pool } = pg;
 const dbUrl = getWorkerDatabaseUrl();
@@ -115,10 +125,14 @@ function checkInternalRateLimit(req: http.IncomingMessage): boolean {
 }
 
 let heartbeatTimer: NodeJS.Timeout | null = null;
+let standbyLeaseTimer: NodeJS.Timeout | null = null;
 let selfPingTimer: NodeJS.Timeout | null = null;
 let jobPoller: { stop: () => void } | null = null;
 let lastExternalKeepAliveTriggerAt = 0;
 let workerLeaseHeld = false;
+let workerFencingToken = 0;
+let workerLeaseExpiresAtIso: string | null = null;
+const diagnosticsIdempotencyCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
 
 function resolvePublicWorkerUrl(): string | null {
   const explicit = cleanEnv('WORKER_PUBLIC_URL');
@@ -161,26 +175,195 @@ function parseSettingObj(raw: unknown): Record<string, unknown> | null {
   return typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
 }
 
+async function buildDetailedHealthPayload(dbOk: boolean) {
+  const telemetry = manager.getReliabilityTelemetry();
+  const poller = getJobPollerTelemetry();
+  const mem = process.memoryUsage();
+  const leaseOwner = dbOk ? await getWorkerLeaseOwner(pool).catch(() => null) : null;
+
+  let sessionSummary = {
+    totalRegistered: 0,
+    dbConnected: 0,
+    dbReconnecting: 0,
+    dbDisconnected: 0,
+    dbError: 0,
+    activeSockets: telemetry.initializedSockets,
+    authenticatedSockets: telemetry.authenticatedSockets,
+    connectedSockets: telemetry.connectedSockets,
+    reconnectingSockets: telemetry.reconnectingCount,
+  };
+  let queuesSummary = {
+    pendingJobs: 0,
+    processingJobs: 0,
+    failedJobs: 0,
+    pendingRetries: 0,
+    deadLetterRetries: 0,
+    pendingScheduled: 0,
+  };
+
+  if (dbOk && pool !== unconfiguredPool) {
+    const [sessRes, jobsRes, retriesRes, schedRes] = await Promise.all([
+      pool
+        .query<{
+          reg: string;
+          conn: string;
+          reconn: string;
+          disc: string;
+          err: string;
+        }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE encrypted_creds IS NOT NULL AND encrypted_creds <> '')::text AS reg,
+             COUNT(*) FILTER (WHERE status = 'connected')::text AS conn,
+             COUNT(*) FILTER (WHERE status IN ('reconnecting', 'initializing', 'waiting_qr', 'waiting_pairing_code'))::text AS reconn,
+             COUNT(*) FILTER (WHERE status = 'disconnected')::text AS disc,
+             COUNT(*) FILTER (WHERE status = 'error' OR (last_error IS NOT NULL AND last_error <> ''))::text AS err
+           FROM bot_connections`
+        )
+        .catch(() => ({ rows: [] as Array<{ reg: string; conn: string; reconn: string; disc: string; err: string }> })),
+      pool
+        .query<{ pending: string; processing: string; failed: string }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE status = 'pending')::text AS pending,
+             COUNT(*) FILTER (WHERE status = 'processing')::text AS processing,
+             COUNT(*) FILTER (WHERE status = 'failed')::text AS failed
+           FROM worker_jobs`
+        )
+        .catch(() => ({ rows: [] as Array<{ pending: string; processing: string; failed: string }> })),
+      pool
+        .query<{ pending: string; failed: string }>(
+          `SELECT
+             COUNT(*) FILTER (WHERE status IN ('pending', 'processing', 'pending_retry'))::text AS pending,
+             COUNT(*) FILTER (WHERE status IN ('failed', 'failed_permanent'))::text AS failed
+           FROM bot_failed_messages`
+        )
+        .catch(() => ({ rows: [] as Array<{ pending: string; failed: string }> })),
+      pool
+        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM bot_scheduled_messages WHERE status = 'pending'`)
+        .catch(() => ({ rows: [] as Array<{ cnt: string }> })),
+    ]);
+
+    const sRow = sessRes.rows[0];
+    if (sRow) {
+      sessionSummary = {
+        ...sessionSummary,
+        totalRegistered: Number(sRow.reg) || 0,
+        dbConnected: Number(sRow.conn) || 0,
+        dbReconnecting: Number(sRow.reconn) || 0,
+        dbDisconnected: Number(sRow.disc) || 0,
+        dbError: Number(sRow.err) || 0,
+      };
+    }
+    const jRow = jobsRes.rows[0];
+    const rRow = retriesRes.rows[0];
+    queuesSummary = {
+      pendingJobs: Number(jRow?.pending) || 0,
+      processingJobs: Number(jRow?.processing) || 0,
+      failedJobs: Number(jRow?.failed) || 0,
+      pendingRetries: Number(rRow?.pending) || 0,
+      deadLetterRetries: Number(rRow?.failed) || 0,
+      pendingScheduled: Number(schedRes.rows[0]?.cnt) || 0,
+    };
+  }
+
+  const stateStages = {
+    workerProcessOnline: !shuttingDown,
+    databaseConnected: dbOk,
+    workerLeaseAcquired: workerLeaseHeld,
+    whatsappSessionInitialized: telemetry.initializedSockets > 0 || telemetry.desiredSessions > 0,
+    whatsappAuthenticated: telemetry.authenticatedSockets > 0,
+    whatsappConnected: telemetry.connectedSockets > 0,
+    messageProcessingOperational:
+      !shuttingDown &&
+      dbOk &&
+      workerLeaseHeld &&
+      poller.running &&
+      telemetry.watchdogActive &&
+      (sessionSummary.totalRegistered === 0 || telemetry.connectedSockets > 0 || telemetry.reconnectingCount > 0),
+  };
+
+  return {
+    ok: dbOk,
+    service: 'ultimate-bot-worker',
+    version: WORKER_VERSION,
+    instanceId: getWorkerInstanceId(),
+    role: workerLeaseHeld ? 'leader' : 'standby',
+    leaderLeaseActive: workerLeaseHeld,
+    alwaysOnline: true,
+    database: pool === unconfiguredPool ? 'unconfigured' : dbOk ? 'connected' : 'offline',
+    uptimeSec: Math.floor(process.uptime()),
+    activeSessions: telemetry.initializedSockets,
+    connectedSessions: telemetry.connectedSockets,
+    stateStages,
+    lease: {
+      held: workerLeaseHeld,
+      ownerId: leaseOwner?.ownerId ?? (workerLeaseHeld ? getWorkerInstanceId() : null),
+      fencingToken: workerFencingToken || leaseOwner?.fencingToken || 0,
+      expiresAtIso: workerLeaseExpiresAtIso ?? leaseOwner?.expiresAtIso ?? null,
+      released: Boolean(leaseOwner?.released),
+    },
+    sessions: sessionSummary,
+    queues: queuesSummary,
+    messageProcessing: {
+      operational: stateStages.messageProcessingOperational,
+      pollerRunning: poller.running,
+      lastPollAt: poller.lastPollAt,
+      lastJobAt: poller.lastJobAt,
+      jobsExecuted: poller.jobsExecuted,
+      jobsFailed: poller.jobsFailed,
+      messagesInboundTotal: telemetry.messagesInboundTotal,
+      messagesOutboundTotal: telemetry.messagesOutboundTotal,
+      lastInboundAt: telemetry.lastInboundAt,
+      lastOutboundAt: telemetry.lastOutboundAt,
+    },
+    watchdog: {
+      active: telemetry.watchdogActive,
+      running: telemetry.watchdogRunning,
+      lastWatchdogAt: telemetry.lastWatchdogAt,
+      pendingTimers: telemetry.pendingTimers,
+      inFlightStarts: telemetry.inFlightStarts,
+      lastErrorAt: telemetry.lastErrorAt,
+      lastErrorMessage: telemetry.lastErrorMessage,
+    },
+    memory: {
+      rssMb: Math.round(mem.rss / (1024 * 1024)),
+      heapUsedMb: Math.round(mem.heapUsed / (1024 * 1024)),
+      heapTotalMb: Math.round(mem.heapTotal / (1024 * 1024)),
+    },
+    keepAlive: telemetry.keepAlive,
+    wsStats: getWsStats(),
+    capabilities: WORKER_CAPABILITIES,
+  };
+}
+
 async function writeHeartbeat(publicUrl: string | null): Promise<void> {
   const instanceId = getWorkerInstanceId();
-  if (!shuttingDown) {
-    const leaseRes = await acquireOrRenewWorkerLease(pool, instanceId, 30_000).catch(() => ({
+  if (!shuttingDown && pool !== unconfiguredPool) {
+    const leaseRes = await acquireOrRenewWorkerLease(pool, instanceId, 25_000).catch(() => ({
       acquired: workerLeaseHeld,
       currentOwner: null,
+      fencingToken: workerFencingToken,
+      expiresAtMs: 0,
+      expiresAtIso: workerLeaseExpiresAtIso,
+      dbNowMs: Date.now(),
     }));
+    if (leaseRes.fencingToken > 0 && leaseRes.acquired) {
+      workerFencingToken = leaseRes.fencingToken;
+      workerLeaseExpiresAtIso = leaseRes.expiresAtIso;
+    }
     if (workerLeaseHeld && !leaseRes.acquired && leaseRes.currentOwner && leaseRes.currentOwner !== instanceId) {
       workerLeaseHeld = false;
       logger.warn(
-        { instanceId, currentOwner: leaseRes.currentOwner },
-        'Another worker instance took leader lease; pausing local WhatsApp sockets reversibly'
+        { instanceId, currentOwner: leaseRes.currentOwner, fencingToken: leaseRes.fencingToken },
+        'Another worker instance holds leader lease; pausing local WhatsApp sockets reversibly'
       );
       void manager.pauseForLeaseYield();
       return;
     }
     const reacquiredLease = !workerLeaseHeld && leaseRes.acquired;
     workerLeaseHeld = leaseRes.acquired;
+    manager.setLeadershipState(workerLeaseHeld, workerFencingToken);
     if (reacquiredLease) {
-      void manager.resumeAfterLeaseAcquired();
+      void manager.resumeAfterLeaseAcquired(workerFencingToken);
     }
   }
 
@@ -194,6 +377,7 @@ async function writeHeartbeat(publicUrl: string | null): Promise<void> {
         JSON.stringify({
           instanceId,
           leaderLeaseActive: workerLeaseHeld,
+          fencingToken: workerFencingToken,
           alwaysOnline: true,
           lastSeenAt: new Date().toISOString(),
           activeSessions: manager.activeSocketCount(),
@@ -242,8 +426,17 @@ async function syncWorkerRegistrationAndHeartbeat(): Promise<void> {
   if (!heartbeatTimer) {
     heartbeatTimer = setInterval(() => {
       void writeHeartbeat(publicUrl);
-    }, 12_000);
+    }, 10_000);
     heartbeatTimer.unref();
+  }
+
+  if (!standbyLeaseTimer) {
+    standbyLeaseTimer = setInterval(() => {
+      if (!workerLeaseHeld && !shuttingDown && neonConnected) {
+        void writeHeartbeat(publicUrl);
+      }
+    }, 3_000);
+    standbyLeaseTimer.unref();
   }
 
   if (registeredUrl && !selfPingTimer) {
@@ -442,7 +635,6 @@ const server = http.createServer(async (req, res) => {
 
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/health') {
     const startedAt = Date.now();
-    const uptimeSec = Math.floor(process.uptime());
     const isInternalPoll =
       req.headers['x-admin-console'] === '1' || req.headers['x-worker-self-ping'] === '1';
     const wantsKeepAlive =
@@ -454,13 +646,22 @@ const server = http.createServer(async (req, res) => {
       keepAliveTriggered = true;
       void manager.pingAllConnectedBots('vercel');
     }
-    try {
-      await pool.query('SELECT 1');
+    const isUnconfigured = pool === unconfiguredPool;
+    let dbOk = !isUnconfigured;
+    if (!isUnconfigured) {
+      try {
+        await pool.query('SELECT 1');
+      } catch {
+        dbOk = false;
+      }
+    }
+
+    if (dbOk || isUnconfigured) {
       if (!isInternalPoll) {
         recordWorkerActivity({
           category: 'vercel',
           summary: `${req.method} /health${wantsKeepAlive ? '?keepalive=1' : ''} (200)`,
-          detail: `${manager.openSocketCount()} connected / ${manager.activeSocketCount()} socket(s)`,
+          detail: `${manager.openSocketCount()} connected / ${manager.activeSocketCount()} socket(s)${isUnconfigured ? ' (no DB)' : ''}`,
           status: 200,
           ok: true,
           durationMs: Date.now() - startedAt,
@@ -471,24 +672,16 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
       }
-      const featureFlags = await getGlobalFeatureFlags(pool).catch(() => null);
+      const [detailed, featureFlags] = await Promise.all([
+        buildDetailedHealthPayload(dbOk),
+        dbOk ? getGlobalFeatureFlags(pool).catch(() => null) : Promise.resolve(null),
+      ]);
       sendJson(res, 200, {
-        ok: true,
-        service: 'ultimate-bot-worker',
-        version: WORKER_VERSION,
-        instanceId: getWorkerInstanceId(),
-        leaderLeaseActive: workerLeaseHeld,
-        alwaysOnline: true,
-        database: pool === unconfiguredPool ? 'mock' : 'connected',
-        activeSessions: manager.activeSocketCount(),
-        connectedSessions: manager.openSocketCount(),
-        uptimeSec,
+        ...detailed,
         keepAliveTriggered,
-        keepAlive: manager.getKeepAliveStatus(),
-        capabilities: WORKER_CAPABILITIES,
         ...(featureFlags ? { featureFlags } : {}),
       });
-    } catch {
+    } else {
       if (!isInternalPoll) {
         recordWorkerActivity({
           category: 'vercel',
@@ -504,21 +697,211 @@ const server = http.createServer(async (req, res) => {
         res.end();
         return;
       }
-      sendJson(res, 503, {
-        ok: false,
-        service: 'ultimate-bot-worker',
-        version: WORKER_VERSION,
-        instanceId: getWorkerInstanceId(),
-        leaderLeaseActive: workerLeaseHeld,
-        alwaysOnline: true,
-        database: 'offline',
-        activeSessions: manager.activeSocketCount(),
-        connectedSessions: manager.openSocketCount(),
-        uptimeSec,
-        keepAlive: manager.getKeepAliveStatus(),
-        capabilities: WORKER_CAPABILITIES,
-      });
+      const offlineDetailed = await buildDetailedHealthPayload(false);
+      sendJson(res, 503, offlineDetailed);
     }
+    return;
+  }
+
+  if (req.method === 'GET' && (pathname === '/internal/worker/manifest' || pathname === '/internal/worker/health')) {
+    if (!checkInternalRateLimit(req)) {
+      sendJson(res, 429, { error: 'Rate limit exceeded. Slow down requests.' });
+      return;
+    }
+    if (
+      !verifyHmac(
+        '',
+        req.headers['x-worker-timestamp'] as string | undefined,
+        req.headers['x-worker-signature'] as string | undefined
+      )
+    ) {
+      sendJson(res, 401, { error: 'Invalid worker signature' });
+      return;
+    }
+    const reqId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim().slice(0, 80) : '';
+    if (reqId) res.setHeader('X-Request-Id', reqId);
+
+    if (pathname === '/internal/worker/manifest') {
+      sendJson(res, 200, {
+        ...buildWorkerManifestPayload(),
+        ...(reqId ? { requestId: reqId } : {}),
+      });
+      return;
+    }
+    const isUnconfigured = pool === unconfiguredPool;
+    let dbOk = !isUnconfigured;
+    if (!isUnconfigured) {
+      try {
+        await pool.query('SELECT 1');
+      } catch {
+        dbOk = false;
+      }
+    }
+    const detailed = await buildDetailedHealthPayload(dbOk);
+    sendJson(res, dbOk || isUnconfigured ? 200 : 503, {
+      ...detailed,
+      ...(reqId ? { requestId: reqId } : {}),
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname === '/internal/worker/diagnostics') {
+    if (!checkInternalRateLimit(req)) {
+      sendJson(res, 429, { error: 'Rate limit exceeded. Slow down requests.' });
+      return;
+    }
+    if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/json')) {
+      sendJson(res, 415, { error: 'Content-Type must be application/json' });
+      return;
+    }
+    let rawBody: string;
+    try {
+      rawBody = await readRawBody(req, MAX_INTERNAL_BODY_BYTES);
+    } catch {
+      sendJson(res, 413, { error: 'Request body is too large' });
+      return;
+    }
+    if (
+      !verifyHmac(
+        rawBody,
+        req.headers['x-worker-timestamp'] as string | undefined,
+        req.headers['x-worker-signature'] as string | undefined
+      )
+    ) {
+      sendJson(res, 401, { error: 'Invalid worker signature' });
+      return;
+    }
+
+    const reqId = typeof req.headers['x-request-id'] === 'string' ? req.headers['x-request-id'].trim().slice(0, 80) : '';
+    const idemKey = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim().slice(0, 120) : '';
+    if (reqId) res.setHeader('X-Request-Id', reqId);
+
+    const nowMs = Date.now();
+    for (const [k, v] of diagnosticsIdempotencyCache) {
+      if (v.expiresAt <= nowMs) diagnosticsIdempotencyCache.delete(k);
+    }
+    if (idemKey && diagnosticsIdempotencyCache.has(idemKey)) {
+      const cached = diagnosticsIdempotencyCache.get(idemKey)!;
+      sendJson(res, 200, { ...cached.payload, idempotentReplay: true, ...(reqId ? { requestId: reqId } : {}) });
+      return;
+    }
+
+    let parsedDiagBody: Record<string, unknown> = {};
+    try {
+      const parsed: unknown = rawBody.trim() ? JSON.parse(rawBody) : {};
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedDiagBody = parsed as Record<string, unknown>;
+      }
+    } catch {
+      sendJson(res, 400, { error: 'Request body must be valid JSON' });
+      return;
+    }
+
+    let dbOk = pool !== unconfiguredPool;
+    if (dbOk) {
+      try {
+        await pool.query('SELECT 1');
+      } catch {
+        dbOk = false;
+      }
+    }
+    const detailed = await buildDetailedHealthPayload(dbOk);
+    const activity = parsedDiagBody.includeActivity === false ? null : getWorkerActivitySnapshot();
+    const recentErrors = (activity?.entries ?? []).filter((e) => !e.ok).slice(0, 20);
+
+    let sessionMetadata: Array<Record<string, unknown>> = [];
+    if (parsedDiagBody.includeSessions !== false && dbOk && pool !== unconfiguredPool) {
+      const sessList = await pool
+        .query<{
+          session_id: string;
+          status: string;
+          connection_method: string | null;
+          last_error: string | null;
+          last_connected_at: Date | null;
+          last_activity_at: Date | null;
+        }>(
+          `SELECT session_id, status, connection_method, last_error, last_connected_at, last_activity_at
+           FROM bot_connections
+           ORDER BY updated_at DESC NULLS LAST
+           LIMIT 50`
+        )
+        .catch(() => ({
+          rows: [] as Array<{
+            session_id: string;
+            status: string;
+            connection_method: string | null;
+            last_error: string | null;
+            last_connected_at: Date | null;
+            last_activity_at: Date | null;
+          }>,
+        }));
+      sessionMetadata = sessList.rows.map((r) => ({
+        sessionId: r.session_id,
+        dbStatus: r.status,
+        method: r.connection_method,
+        liveSocketConnected: manager.isSocketOpen(r.session_id),
+        connecting: manager.isSessionConnecting(r.session_id),
+        lastError: r.last_error ? r.last_error.slice(0, 160) : null,
+        lastConnectedAt: r.last_connected_at,
+        lastActivityAt: r.last_activity_at,
+      }));
+    }
+
+    const checks = [
+      {
+        name: 'worker_process',
+        status: detailed.stateStages.workerProcessOnline ? 'healthy' : 'failing',
+        detail: `Instance ${detailed.instanceId} uptime ${detailed.uptimeSec}s`,
+      },
+      {
+        name: 'neon_database',
+        status: dbOk ? 'healthy' : 'failing',
+        detail: dbOk ? 'PostgreSQL connection verified' : 'PostgreSQL query failed',
+      },
+      {
+        name: 'leader_lease',
+        status: detailed.lease.held ? 'healthy' : 'degraded',
+        detail: detailed.lease.held
+          ? `Held by self (fencing #${detailed.lease.fencingToken})`
+          : `Standby mode (current leader: ${detailed.lease.ownerId || 'unclaimed'})`,
+      },
+      {
+        name: 'whatsapp_sessions',
+        status:
+          detailed.sessions.totalRegistered === 0 || detailed.sessions.connectedSockets > 0
+            ? 'healthy'
+            : detailed.sessions.reconnectingSockets > 0
+              ? 'degraded'
+              : 'failing',
+        detail: `${detailed.sessions.connectedSockets}/${detailed.sessions.totalRegistered} registered session(s) live`,
+      },
+      {
+        name: 'message_processing',
+        status: detailed.stateStages.messageProcessingOperational ? 'healthy' : 'degraded',
+        detail: `Poller ${detailed.messageProcessing.pollerRunning ? 'running' : 'stopped'} · ${detailed.queues.pendingJobs} pending jobs, ${detailed.queues.deadLetterRetries} dead-letter`,
+      },
+    ];
+    const overallStatus = checks.some((c) => c.status === 'failing')
+      ? 'critical'
+      : checks.some((c) => c.status === 'degraded')
+        ? 'degraded'
+        : 'healthy';
+
+    const diagPayload: Record<string, unknown> = {
+      ...detailed,
+      ok: dbOk,
+      overallStatus,
+      generatedAt: new Date().toISOString(),
+      checks,
+      recentErrors,
+      ...(sessionMetadata.length > 0 ? { sessionList: sessionMetadata } : {}),
+      ...(activity ? { activitySummary: { vercelFetchCount: activity.vercelFetchCount, lastVercelFetchAt: activity.lastVercelFetchAt, entriesCount: activity.entries.length } } : {}),
+      ...(reqId ? { requestId: reqId } : {}),
+    };
+    if (idemKey) {
+      diagnosticsIdempotencyCache.set(idemKey, { expiresAt: nowMs + 60_000, payload: diagPayload });
+    }
+    sendJson(res, 200, diagPayload);
     return;
   }
 
@@ -547,6 +930,7 @@ const server = http.createServer(async (req, res) => {
   const isContactsList = pathname === '/internal/whatsapp/contacts/list';
   const isContactsSync = pathname === '/internal/whatsapp/contacts/sync';
   const isContactsUpdate = pathname === '/internal/whatsapp/contacts/update';
+  const isContactsImport = pathname === '/internal/whatsapp/contacts/import';
   const isStatusesList = pathname === '/internal/whatsapp/statuses/list';
   const isStatusesDownload = pathname === '/internal/whatsapp/statuses/download';
   const isStatusesPrefs = pathname === '/internal/whatsapp/statuses/preferences';
@@ -560,6 +944,9 @@ const server = http.createServer(async (req, res) => {
   const isRetries = pathname === '/internal/whatsapp/retries';
   const isDiagnostics = pathname === '/internal/whatsapp/diagnostics';
   const isChannelEnsure = pathname === '/internal/whatsapp/channel/ensure';
+  const isMemoryList = pathname === '/internal/whatsapp/memory/list';
+  const isMemoryConsolidate = pathname === '/internal/whatsapp/memory/consolidate';
+  const isMemoryPdf = pathname === '/internal/whatsapp/memory/pdf';
 
   const isKnownInternal =
     isConnect ||
@@ -585,6 +972,7 @@ const server = http.createServer(async (req, res) => {
     isContactsList ||
     isContactsSync ||
     isContactsUpdate ||
+    isContactsImport ||
     isStatusesList ||
     isStatusesDownload ||
     isStatusesPrefs ||
@@ -597,7 +985,10 @@ const server = http.createServer(async (req, res) => {
     isSchedules ||
     isRetries ||
     isDiagnostics ||
-    isChannelEnsure;
+    isChannelEnsure ||
+    isMemoryList ||
+    isMemoryConsolidate ||
+    isMemoryPdf;
 
   if (req.method !== 'POST' || !isKnownInternal) {
     sendJson(res, 404, { error: 'Not found' });
@@ -735,6 +1126,7 @@ const server = http.createServer(async (req, res) => {
       !(
         isContactsList ||
         isContactsUpdate ||
+        isContactsImport ||
         isStatusesList ||
         isStatusesPrefs ||
         isStatusesReactions ||
@@ -743,7 +1135,10 @@ const server = http.createServer(async (req, res) => {
         isUserSettings ||
         isSchedules ||
         isRetries ||
-        isChannelEnsure
+        isChannelEnsure ||
+        isMemoryList ||
+        isMemoryConsolidate ||
+        isMemoryPdf
       );
 
     if (!userId || (requiresSessionId && !sessionId)) {
@@ -851,6 +1246,93 @@ const server = http.createServer(async (req, res) => {
         payload: { contactId: updated.id, primaryJid: updated.primaryJid, statusWatchMode: updated.statusWatchMode },
       });
       sendJson(res, 200, { ok: true, contact: updated });
+      return;
+    }
+
+    if (isContactsImport) {
+      const rawContacts = Array.isArray(body.contacts) ? body.contacts : null;
+      if (!rawContacts || rawContacts.length === 0) {
+        sendJson(res, 400, { error: 'contacts array is required (max 500 per request)' });
+        return;
+      }
+      const normalizedInputs: PhoneContactImportInput[] = rawContacts
+        .slice(0, 500)
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+        .map((item) => ({
+          name: typeof item.name === 'string' ? item.name : typeof item.displayName === 'string' ? item.displayName : undefined,
+          phone: typeof item.phone === 'string' ? item.phone : typeof item.phoneNumber === 'string' ? item.phoneNumber : '',
+          customNotes: typeof item.customNotes === 'string' ? item.customNotes : undefined,
+          statusWatchMode:
+            item.statusWatchMode === 'watch' || item.statusWatchMode === 'exclude' || item.statusWatchMode === 'default'
+              ? (item.statusWatchMode as StatusWatchMode)
+              : undefined,
+        }));
+      const imported = await importPhoneContacts(pool, {
+        userId,
+        sessionId: sessionId || undefined,
+        defaultCountryCode: typeof body.defaultCountryCode === 'string' ? body.defaultCountryCode : undefined,
+        contacts: normalizedInputs,
+      });
+      publishWorkerEvent({
+        type: 'contact.updated',
+        userId,
+        sessionId: sessionId || undefined,
+        payload: { source: 'phone_import', imported: imported.imported, updated: imported.updated },
+      });
+      recordWorkerActivity({
+        category: 'vercel',
+        summary: `POST /internal/whatsapp/contacts/import (200)`,
+        detail: `${imported.imported} added, ${imported.updated} updated`,
+        status: 200,
+        ok: true,
+        durationMs: Date.now() - reqStartedAt,
+      });
+      sendJson(res, 200, imported);
+      return;
+    }
+
+    if (isMemoryList) {
+      const pdfs = await listMemoryPdfs(pool, {
+        userId,
+        limit: typeof body.limit === 'number' ? body.limit : undefined,
+      });
+      sendJson(res, 200, { ok: true, pdfs, workerBusy: manager.isWorkerBusy() });
+      return;
+    }
+
+    if (isMemoryConsolidate) {
+      const result = await runIdleMemoryPdfConsolidation(pool, {
+        userId,
+        force: Boolean(body.force),
+        isWorkerBusy: () => manager.isWorkerBusy(),
+        maxPerCycle: typeof body.limit === 'number' ? body.limit : 20,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    if (isMemoryPdf) {
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!id) {
+        sendJson(res, 400, { error: 'id is required' });
+        return;
+      }
+      const item = await getMemoryPdfById(pool, id, userId);
+      if (!item) {
+        sendJson(res, 404, { error: 'Memory PDF not found' });
+        return;
+      }
+      sendJson(res, 200, {
+        ok: true,
+        id: item.id,
+        title: item.title,
+        contactName: item.contactName,
+        remoteJid: item.remoteJid,
+        factsCount: item.factsCount,
+        byteSize: item.byteSize,
+        lastConsolidatedAt: item.lastConsolidatedAt,
+        pdfBase64: item.pdfBuffer.toString('base64'),
+      });
       return;
     }
 
@@ -1664,45 +2146,38 @@ async function verifyNeonAndRestore(): Promise<void> {
       await ensurePlatformTables(pool);
       await syncEnvAiProviders(pool);
       startAiSelfHealingLoop(pool);
-      // Coordinate rolling-deploy handoff via Neon lease without stalling boot on stale replicas
-      let leaseRes = await acquireOrRenewWorkerLease(pool, getWorkerInstanceId(), 30_000);
+      // Atomic DB-time worker leader lease acquisition; standby replicas never steal an active unexpired leader lease.
+      let leaseRes = await acquireOrRenewWorkerLease(pool, getWorkerInstanceId(), 25_000);
       if (!leaseRes.acquired && !shuttingDown) {
-        const hbRes = await pool
-          .query<{ value: unknown }>(`SELECT value FROM system_settings WHERE key = 'worker_heartbeat' LIMIT 1`)
-          .catch(() => ({ rows: [] as Array<{ value: unknown }> }));
-        const hbObj = parseSettingObj(hbRes.rows[0]?.value);
-        const hbSeenMs = typeof hbObj?.lastSeenAt === 'string' ? Date.parse(hbObj.lastSeenAt) : 0;
-        const ownerStillAlive =
-          Boolean(hbObj?.instanceId && hbObj.instanceId === leaseRes.currentOwner) &&
-          Number.isFinite(hbSeenMs) &&
-          Date.now() - hbSeenMs < 15_000;
-
-        const leaseDeadline = ownerStillAlive ? Date.now() + 6_000 : Date.now();
+        const leaseDeadline = Date.now() + 4_000;
         while (!leaseRes.acquired && !shuttingDown && Date.now() < leaseDeadline) {
           logger.info(
             { currentOwner: leaseRes.currentOwner },
             'Waiting briefly for previous worker replica to yield leader lease'
           );
           await new Promise((r) => setTimeout(r, 400));
-          leaseRes = await acquireOrRenewWorkerLease(pool, getWorkerInstanceId(), 30_000);
+          leaseRes = await acquireOrRenewWorkerLease(pool, getWorkerInstanceId(), 25_000);
         }
       }
-      if (!leaseRes.acquired && !shuttingDown) {
-        await forceClaimWorkerLease(pool, getWorkerInstanceId(), 30_000).catch(() => false);
-        workerLeaseHeld = true;
-      } else {
-        workerLeaseHeld = leaseRes.acquired;
-      }
+      workerLeaseHeld = leaseRes.acquired;
+      workerFencingToken = leaseRes.fencingToken;
+      workerLeaseExpiresAtIso = leaseRes.expiresAtIso;
+      manager.setLeadershipState(workerLeaseHeld, workerFencingToken);
 
       await syncWorkerRegistrationAndHeartbeat();
       manager.startWatchdog();
+      startIdleMemoryPdfLoop(pool, {
+        isLeader: () => workerLeaseHeld && !shuttingDown,
+        isWorkerBusy: () => manager.isWorkerBusy(),
+        intervalMs: 90_000,
+      });
       if (!jobPoller) {
-        jobPoller = startJobPoller(pool, manager);
+        jobPoller = startJobPoller(pool, manager, { isLeader: () => workerLeaseHeld && !shuttingDown });
       }
       recordWorkerActivity({
         category: 'system',
         summary: 'Worker connected to Neon DB & ready',
-        detail: `Instance ${getWorkerInstanceId()} (lease=${workerLeaseHeld})`,
+        detail: `Instance ${getWorkerInstanceId()} (lease=${workerLeaseHeld}, token=${workerFencingToken})`,
         ok: true,
       });
       if (workerLeaseHeld && !shuttingDown) {
@@ -1776,6 +2251,10 @@ async function shutdown() {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  if (standbyLeaseTimer) {
+    clearInterval(standbyLeaseTimer);
+    standbyLeaseTimer = null;
+  }
   if (selfPingTimer) {
     clearInterval(selfPingTimer);
     selfPingTimer = null;
@@ -1785,6 +2264,8 @@ async function shutdown() {
     jobPoller = null;
   }
   stopAiSelfHealingLoop();
+  stopIdleMemoryPdfLoop();
+  stopWsHub();
   const serverClosed = new Promise<void>((resolve) => server.close(() => resolve()));
   if (typeof server.closeIdleConnections === 'function') {
     server.closeIdleConnections();

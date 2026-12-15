@@ -61,7 +61,7 @@ export function detectAiTaskType(params: {
     return 'coding_technical';
   }
   if (
-    raw.length >= 180 ||
+    raw.length >= 240 ||
     /\b(?:step[- ]by[- ]step|analyze|architecture|trade[- ]offs|compare|reason|prove|derive|strategy|diagnose|calculate)\b/i.test(
       raw
     )
@@ -77,11 +77,17 @@ function taskSuitabilityBonus(model: OpenRouterRegistryRecord, task: AiTaskType,
 
   if (complexity === 'simple_greeting' || complexity === 'translation' || complexity === 'summarization') {
     // Prefer lightweight, ultra-fast low-overhead models for simple greetings, translations, and compact summaries
-    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 38;
-    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 32;
-    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 24;
-    else if (/(?:lite|mini|nano|flash|lightning|1\.7b|3b|4b|8b)/i.test(id)) bonus += 16;
-    else if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus -= 12;
+    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 44;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 38;
+    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 30;
+    else if (/(?:lite|mini|nano|flash|lightning|1\.7b|3b|4b|8b)/i.test(id)) bonus += 18;
+    else if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus -= 16;
+  } else if (complexity === 'standard_chat') {
+    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 32;
+    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 28;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 24;
+    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 22;
+    else if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus -= 6;
   } else if (complexity === 'complex_reasoning') {
     if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus += 40;
     else if (id === 'recursive/flint-v1.1:free' || id === '~recursive/flint-latest:free') bonus += 30;
@@ -89,10 +95,10 @@ function taskSuitabilityBonus(model: OpenRouterRegistryRecord, task: AiTaskType,
   }
 
   if (task === 'general_chat') {
-    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 25;
-    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 20;
-    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 18;
-    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 14;
+    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 28;
+    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 24;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 20;
+    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 18;
     else if (id === 'openrouter/free') bonus += 10;
   } else if (task === 'advanced_reasoning') {
     if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus += 35;

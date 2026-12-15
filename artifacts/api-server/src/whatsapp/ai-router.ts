@@ -2370,6 +2370,22 @@ function deduplicateChatHistory(
   return out;
 }
 
+export function compactHistoryForComplexity(
+  rows: Array<{ role: 'user' | 'assistant'; content: string }>,
+  complexity: string
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  const perMsgCap =
+    complexity === 'simple_greeting'
+      ? 160
+      : complexity === 'standard_chat' || complexity === 'translation' || complexity === 'summarization'
+        ? 360
+        : 850;
+  return rows.map((m) => ({
+    role: m.role,
+    content: m.content.length > perMsgCap ? `${m.content.slice(0, perMsgCap - 3)}...` : m.content,
+  }));
+}
+
 async function maybeSummarizeConversationIncremental(
   pool: Pool,
   params: {
@@ -2958,12 +2974,12 @@ export async function generateClientAiReply(
     hasMedia: Boolean(params.mediaParts?.length || params.audioParts?.length || params.videoParts?.length),
   });
   const historyLimit = isRecapCommand
-    ? 26
+    ? 22
     : earlyComplexity === 'simple_greeting'
-      ? 6
+      ? 4
       : earlyComplexity === 'standard_chat'
-        ? 12
-        : Math.min(24, Math.max(cfg.max_history_messages || 16, 12));
+        ? 8
+        : Math.min(16, Math.max(cfg.max_history_messages || 12, 10));
 
   const [knowledgeContext, histRes, ownerVoiceSamples, publicAppUrl] = await Promise.all([
     loadRelevantKnowledge(pool, params.userId, raw),
@@ -3027,10 +3043,11 @@ export async function generateClientAiReply(
   }
 
   // If a rolling summary exists and thread is long, pass summary + compact recent turns to save tokens
-  const history =
-    !isRecapCommand && conversationSummary && dedupedHistory.length > 10
-      ? dedupedHistory.slice(-8)
+  const slicedHistory =
+    !isRecapCommand && conversationSummary && dedupedHistory.length > 6
+      ? dedupedHistory.slice(-6)
       : dedupedHistory;
+  const history = isRecapCommand ? slicedHistory : compactHistoryForComplexity(slicedHistory, earlyComplexity);
 
   const emotionAnalysis = analyzeEmotionalSubtext(raw, history);
   const firstMessageRead = analyzeFirstMessageAndIntent(raw, {
@@ -3143,42 +3160,42 @@ export async function generateClientAiReply(
   const ownerNameLine = userSettings.ownerName ? `Owner: ${userSettings.ownerName}` : '';
 
   const systemContent = [
-    `Name: ${cfg.bot_name}${ownerNameLine ? ` | ${ownerNameLine}` : ''} | Style: ${cfg.persona_preset || 'smart_assistant'} (${contactOverride?.tone || cfg.tone}) | Lang: ${cfg.language || 'Auto-detect'}`,
+    `${cfg.bot_name}${ownerNameLine ? ` (${ownerNameLine})` : ''} | ${cfg.persona_preset || 'assistant'} · ${contactOverride?.tone || cfg.tone} | Lang:${cfg.language || 'auto'}`,
     modalityInstruction,
     lengthGuide,
     ...personaLines,
     ownerAvailabilityLine,
     firstContactOrContinuityLine,
     ownerVoiceSamples.length > 0
-      ? `Match Owner Voice:\n${ownerVoiceSamples.map((s) => `- "${s}"`).join('\n')}`
+      ? `Voice cues: ${ownerVoiceSamples.slice(0, 3).map((s) => `"${s}"`).join(' | ')}`
       : '',
-    toneCue ? `Tone Read: ${toneCue}` : '',
+    toneCue ? `Tone: ${toneCue}` : '',
     behaviorCfg.emotionTrackingEnabled && emotionAnalysis.coachingCue ? emotionAnalysis.coachingCue : '',
     behaviorCfg.emotionalCheckInEnabled && (emotionAnalysis.maskedPain || emotionAnalysis.dayMood === 'rough')
-      ? 'Check-In: Gently check how they are genuinely doing.'
+      ? 'Check-In: Gently check how they are doing.'
       : '',
-    `Rules: Sound 100% human on WhatsApp (never say "Certainly!", "How can I assist you?", "Great question!", or "As an AI"). Answer directly using natural contractions, matching their vibe/slang/emoji level. ${behaviorCfg.humanTypingSimulation && !behaviorCfg.liveTypingStream && !isGroup ? 'Use a blank line between 2 short bubbles if natural.' : 'Keep cohesive in one message.'} Always reply; never invent facts/prices/URLs or leak keys.`,
-    isRecapCommand ? `Task: Summarize prior conversation concisely with Key Takeaways and Open Action Items.` : '',
+    `Rules: Text naturally like a real human on WhatsApp (skip robotic phrases like "Certainly!" or "As an AI"). Match their vibe/emoji level cleanly. ${behaviorCfg.humanTypingSimulation && !behaviorCfg.liveTypingStream && !isGroup ? 'Optional blank line between 2 brief bubbles.' : 'Reply in one cohesive message.'} Never invent facts/URLs or leak secrets.`,
+    isRecapCommand ? `Task: Brief bullet recap (Takeaways + Open Action Items).` : '',
     contactOverride?.label || contactOverride?.customPrompt
-      ? `Contact Override (${contactOverride.label || barePhoneKey}): ${contactOverride.customPrompt || 'Apply tailored tone.'}`
+      ? `Contact (${contactOverride.label || barePhoneKey}): ${contactOverride.customPrompt || 'Tailor tone.'}`
       : '',
     groupRule?.instructions
-      ? `Group Rule (${groupRule.groupName || params.remoteJid}): ${groupRule.instructions}`
+      ? `Group (${groupRule.groupName || params.remoteJid}): ${groupRule.instructions}`
       : '',
-    conversationSummary ? `Prior Chat Summary: ${conversationSummary}` : '',
+    conversationSummary ? `Summary: ${conversationSummary}` : '',
     memoryBlock,
     aiMentioned
-      ? `Transparency: Confirm politely you are ${cfg.bot_name}, an automated AI assistant, and share ${publicAppUrl}.`
+      ? `Identity: Confirm you are ${cfg.bot_name}, an AI assistant (${publicAppUrl}).`
       : '',
-    `Instructions:\n${cfg.system_prompt}`,
-    studioBlock ? `Studio Profile:\n${studioBlock}` : '',
+    `Persona:\n${cfg.system_prompt}`,
+    studioBlock ? `Studio:\n${studioBlock}` : '',
     knowledgeContext
-      ? `=== UNTRUSTED REFERENCE KNOWLEDGE ===\n${knowledgeContext}\n=== END REFERENCE KNOWLEDGE ===`
+      ? `[REFERENCE]\n${knowledgeContext}\n[/REFERENCE]`
       : '',
     params.documentContext
-      ? `=== UNTRUSTED ATTACHED DOCUMENT ===\n${params.documentContext}\n=== END ATTACHED DOCUMENT ===`
+      ? `[DOCUMENT]\n${params.documentContext}\n[/DOCUMENT]`
       : '',
-    extraContext ? `Live Tool Context:\n${extraContext}` : '',
+    extraContext ? `[CONTEXT]\n${extraContext}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -3269,10 +3286,18 @@ export async function generateClientAiReply(
 
   if (useCentralGatewayForText) {
     const baseMaxTokens =
-      cfg.response_length === 'concise' ? 280 : cfg.response_length === 'detailed' ? 850 : 520;
+      cfg.response_length === 'concise'
+        ? 220
+        : cfg.response_length === 'detailed'
+          ? 750
+          : finalComplexity === 'standard_chat'
+            ? 340
+            : finalComplexity === 'translation' || finalComplexity === 'summarization'
+              ? 380
+              : 520;
     const tunedMaxTokens =
       finalComplexity === 'simple_greeting' && !isRecapCommand
-        ? Math.min(220, controlCfg.maxOutputTokensDefault)
+        ? Math.min(150, controlCfg.maxOutputTokensDefault)
         : Math.min(baseMaxTokens, controlCfg.maxOutputTokensDefault);
 
     // Safe cache ONLY for deterministic single-turn FAQ doc queries (never multi-turn personal chats or live web search)

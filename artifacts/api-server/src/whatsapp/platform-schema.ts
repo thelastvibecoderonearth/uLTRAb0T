@@ -551,6 +551,84 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
         ON ai_budget_alerts (created_at DESC)
       `);
 
+      // Worker Intelligence Center: integration history & diagnostics audit log (never stores secrets)
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS worker_integration_history (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          event_type TEXT NOT NULL,
+          worker_url TEXT,
+          overall_status TEXT NOT NULL DEFAULT 'unknown',
+          summary TEXT NOT NULL,
+          health_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+          route_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
+          details JSONB NOT NULL DEFAULT '{}'::jsonb,
+          worker_version TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_worker_intel_history_created
+        ON worker_integration_history (created_at DESC)
+      `);
+
+      // Worker AI Engineering reports & reviewable patch proposals
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS worker_ai_reports (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          issue_key TEXT NOT NULL,
+          title TEXT NOT NULL,
+          severity TEXT NOT NULL DEFAULT 'medium',
+          status TEXT NOT NULL DEFAULT 'open',
+          source TEXT NOT NULL DEFAULT 'deterministic',
+          root_cause TEXT NOT NULL,
+          affected_files JSONB NOT NULL DEFAULT '[]'::jsonb,
+          recommended_fix TEXT NOT NULL,
+          patch_diff TEXT,
+          patch_target_file TEXT,
+          patch_search TEXT,
+          patch_replace TEXT,
+          test_results JSONB NOT NULL DEFAULT '{}'::jsonb,
+          remaining_issues JSONB NOT NULL DEFAULT '[]'::jsonb,
+          model_used TEXT,
+          approved_by TEXT,
+          applied_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_worker_ai_reports_status_created
+        ON worker_ai_reports (status, created_at DESC)
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_worker_ai_reports_issue_key
+        ON worker_ai_reports (issue_key, created_at DESC)
+      `);
+
+      // AI Long-Term Memory PDFs consolidated when worker is idle
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS bot_memory_pdfs (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          remote_jid TEXT NOT NULL,
+          contact_name TEXT,
+          title TEXT NOT NULL,
+          content_text TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          pdf_b64 TEXT NOT NULL,
+          facts_count INTEGER NOT NULL DEFAULT 0,
+          byte_size INTEGER NOT NULL DEFAULT 0,
+          last_consolidated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (user_id, remote_jid)
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_bot_memory_pdfs_user_updated
+        ON bot_memory_pdfs (user_id, last_consolidated_at DESC)
+      `);
+
       schemaEnsured = true;
     } catch (err) {
       logger.error({ err }, 'Failed ensuring platform schema tables in Neon');

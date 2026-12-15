@@ -65,11 +65,18 @@ import {
   validateBehaviorPatch,
   type FlirtLevel,
 } from './behavior-store.js';
+import {
+  getMemoryPdfById,
+  listMemoryPdfs,
+  runIdleMemoryPdfConsolidation,
+} from './memory-pdf-service.js';
 import { ensurePlatformTables } from './platform-schema.js';
 import {
+  importPhoneContacts,
   listUserContacts,
   updateContactPreferences,
   type IdentityResolutionStatus,
+  type PhoneContactImportInput,
   type StatusWatchMode,
 } from './identity-resolver.js';
 import {
@@ -88,6 +95,23 @@ import {
 import { listDeletedMessages, listViewOnceItems } from './vault-service.js';
 import { getWsStats, publishWorkerEvent } from './ws-hub.js';
 import { getWorkerInstanceId, getWorkerLeaseOwner } from './worker-lease.js';
+import { WORKER_ROUTE_MANIFEST } from './worker-manifest.js';
+import {
+  discoverWorkerEndpoint,
+  getStoredWorkerConfig,
+  listWorkerIntegrationHistory,
+  runAllSafeRouteTests,
+  runSafeRouteTest,
+  saveStoredWorkerUrl,
+} from './worker-intelligence.js';
+import {
+  applyApprovedAiPatch,
+  dismissAiReport,
+  generateAiPatchProposal,
+  listWorkerAiReports,
+  runAiWorkerEngineeringAnalysis,
+  runDeterministicWorkerAudit,
+} from './worker-ai-engineer.js';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const overviewRecoveryThrottle = new Map<string, number>();
@@ -1711,12 +1735,48 @@ export async function handleAdminApiRequest(
     }
 
     if (req.method === 'GET' && pathname === '/admin/api/behavior') {
-      const [config, contacts, reminders] = await Promise.all([
+      const [config, contacts, reminders, memoryPdfs] = await Promise.all([
         getBehaviorConfig(pool),
         listContactProfiles(pool, 100),
         listUpcomingReminders(pool, 30),
+        listMemoryPdfs(pool, { limit: 60 }),
       ]);
-      sendJson(res, 200, { config, contacts, reminders });
+      sendJson(res, 200, { config, contacts, reminders, memoryPdfs, workerBusy: manager.isWorkerBusy() });
+      return true;
+    }
+
+    if (req.method === 'GET' && pathname === '/admin/api/memory/pdfs') {
+      const reqUrl = new URL(req.url || '/', 'http://localhost');
+      const userIdFilter = (reqUrl.searchParams.get('userId') || '').trim() || undefined;
+      const pdfs = await listMemoryPdfs(pool, { userId: userIdFilter, limit: 80 });
+      sendJson(res, 200, { ok: true, pdfs, workerBusy: manager.isWorkerBusy() });
+      return true;
+    }
+
+    if (req.method === 'GET' && pathname === '/admin/api/memory/pdf') {
+      const reqUrl = new URL(req.url || '/', 'http://localhost');
+      const id = (reqUrl.searchParams.get('id') || '').trim();
+      if (!id) {
+        sendJson(res, 400, { error: 'id is required' });
+        return true;
+      }
+      const item = await getMemoryPdfById(pool, id);
+      if (!item) {
+        sendJson(res, 404, { error: 'Memory PDF not found.' });
+        return true;
+      }
+      const safeName = (item.contactName || item.remoteJid || 'contact-memory')
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60) || 'contact-memory';
+      res.writeHead(200, {
+        ...securityHeaders,
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${safeName}-memory.pdf"`,
+        'Content-Length': String(item.pdfBuffer.length),
+      });
+      res.end(item.pdfBuffer);
       return true;
     }
 
@@ -2093,6 +2153,37 @@ export async function handleAdminApiRequest(
       return true;
     }
 
+    if (req.method === 'GET' && pathname === '/admin/api/worker-intel/state') {
+      await ensurePlatformTables(pool).catch(() => {});
+      const [storedConfig, history, reports, leaseOwner, discovery] = await Promise.all([
+        getStoredWorkerConfig(pool),
+        listWorkerIntegrationHistory(pool, 40),
+        listWorkerAiReports(pool, 30),
+        getWorkerLeaseOwner(pool).catch(() => null),
+        discoverWorkerEndpoint(pool, { saveSnapshot: false }).catch(() => null),
+      ]);
+      const localTelemetry = manager.getReliabilityTelemetry();
+      const mem = process.memoryUsage();
+      sendJson(res, 200, {
+        ok: true,
+        config: storedConfig,
+        instanceId: getWorkerInstanceId(),
+        workerVersion: WORKER_VERSION,
+        leaseOwner,
+        localTelemetry,
+        memory: {
+          rssMb: Math.round(mem.rss / 1024 / 1024),
+          heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
+          heapTotalMb: Math.round(mem.heapTotal / 1024 / 1024),
+        },
+        discovery,
+        manifestRoutes: WORKER_ROUTE_MANIFEST,
+        history,
+        reports,
+      });
+      return true;
+    }
+
     const postRoutes = new Set([
       '/admin/api/ai-control/refresh-catalog',
       '/admin/api/ai-control/refresh-quota',
@@ -2117,7 +2208,17 @@ export async function handleAdminApiRequest(
       '/admin/api/contacts/update',
       '/admin/api/contacts/delete',
       '/admin/api/contacts/sync',
+      '/admin/api/contacts/import',
       '/admin/api/contacts/watch',
+      '/admin/api/worker-intel/save-url',
+      '/admin/api/worker-intel/discover',
+      '/admin/api/worker-intel/run-diagnostics',
+      '/admin/api/worker-intel/reconnect-diagnostics',
+      '/admin/api/worker-intel/test-route',
+      '/admin/api/worker-intel/ai-analyze',
+      '/admin/api/worker-intel/ai-generate-patch',
+      '/admin/api/worker-intel/ai-apply-patch',
+      '/admin/api/worker-intel/ai-dismiss',
       '/admin/api/statuses/download',
       '/admin/api/statuses/preferences',
       '/admin/api/statuses/react',
@@ -2456,6 +2557,119 @@ export async function handleAdminApiRequest(
         }
         const synced = await manager.syncContactsForSession({ userId, sessionId });
         sendJson(res, 200, synced);
+      } else if (pathname === '/admin/api/contacts/import') {
+        const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
+        const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+        const contactsRaw = Array.isArray(body.contacts) ? body.contacts : [];
+        if (!userId || contactsRaw.length === 0) {
+          sendJson(res, 400, { error: 'userId and a non-empty contacts array are required.' });
+          return true;
+        }
+        const contacts: PhoneContactImportInput[] = contactsRaw
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+          .map((item) => ({
+            name: typeof item.name === 'string' ? item.name : undefined,
+            phone: typeof item.phone === 'string' ? item.phone : '',
+            customNotes: typeof item.customNotes === 'string' ? item.customNotes : undefined,
+            statusWatchMode:
+              item.statusWatchMode === 'watch' || item.statusWatchMode === 'exclude' || item.statusWatchMode === 'default'
+                ? item.statusWatchMode
+                : undefined,
+          }));
+        const out = await importPhoneContacts(pool, {
+          userId,
+          sessionId: sessionId || undefined,
+          defaultCountryCode: typeof body.defaultCountryCode === 'string' ? body.defaultCountryCode : undefined,
+          contacts,
+        });
+        publishWorkerEvent({
+          type: 'contact.updated',
+          userId,
+          payload: { source: 'phone_import', imported: out.imported, updated: out.updated },
+        });
+        sendJson(res, 200, out);
+      } else if (pathname === '/admin/api/worker-intel/save-url') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const workerUrl = typeof body.workerUrl === 'string' ? body.workerUrl.trim() : '';
+        const label = typeof body.label === 'string' ? body.label.trim() : undefined;
+        const saved = await saveStoredWorkerUrl(pool, { workerUrl, label });
+        if (!saved.ok) {
+          sendJson(res, 400, { error: saved.error });
+          return true;
+        }
+        const [discovery, safeTests] = await Promise.all([
+          discoverWorkerEndpoint(pool, { workerUrl: saved.workerUrl, saveSnapshot: true }),
+          runAllSafeRouteTests(pool, { workerUrl: saved.workerUrl, saveHistory: true }),
+        ]);
+        sendJson(res, 200, { ok: true, workerUrl: saved.workerUrl, discovery, safeTests });
+      } else if (pathname === '/admin/api/worker-intel/discover') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const workerUrl = typeof body.workerUrl === 'string' ? body.workerUrl.trim() : undefined;
+        const discovery = await discoverWorkerEndpoint(pool, { workerUrl, saveSnapshot: true });
+        sendJson(res, 200, { ok: discovery.ok, discovery });
+      } else if (pathname === '/admin/api/worker-intel/run-diagnostics') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const workerUrl = typeof body.workerUrl === 'string' ? body.workerUrl.trim() : undefined;
+        const [audit, safeTests] = await Promise.all([
+          runDeterministicWorkerAudit(pool, { workerUrl }),
+          runAllSafeRouteTests(pool, { workerUrl, saveHistory: true }),
+        ]);
+        sendJson(res, 200, { ok: true, audit, safeTests });
+      } else if (pathname === '/admin/api/worker-intel/reconnect-diagnostics') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const pingSweep = await manager.pingAllConnectedBots('admin');
+        const discovery = await discoverWorkerEndpoint(pool, {
+          workerUrl: typeof body.workerUrl === 'string' ? body.workerUrl.trim() : undefined,
+          saveSnapshot: true,
+        });
+        sendJson(res, 200, { ok: true, pingSweep, discovery });
+      } else if (pathname === '/admin/api/worker-intel/test-route') {
+        const result = await runSafeRouteTest(pool, {
+          routeId: typeof body.routeId === 'string' ? body.routeId.trim() : undefined,
+          path: typeof body.path === 'string' ? body.path.trim() : undefined,
+          method: typeof body.method === 'string' ? body.method.trim() : undefined,
+          workerUrl: typeof body.workerUrl === 'string' ? body.workerUrl.trim() : undefined,
+        });
+        sendJson(res, 200, { ok: result.ok, result });
+      } else if (pathname === '/admin/api/worker-intel/ai-analyze') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const out = await runAiWorkerEngineeringAnalysis(pool, {
+          workerUrl: typeof body.workerUrl === 'string' ? body.workerUrl.trim() : undefined,
+          useOpenRouter: body.useOpenRouter !== false,
+          issueHint: typeof body.issueHint === 'string' ? body.issueHint.trim() : undefined,
+        });
+        sendJson(res, 200, out);
+      } else if (pathname === '/admin/api/worker-intel/ai-generate-patch') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const out = await generateAiPatchProposal(pool, {
+          reportId: typeof body.reportId === 'string' ? body.reportId.trim() : undefined,
+          issueKey: typeof body.issueKey === 'string' ? body.issueKey.trim() : undefined,
+          targetFile: typeof body.targetFile === 'string' ? body.targetFile.trim() : undefined,
+          instructions: typeof body.instructions === 'string' ? body.instructions.trim() : undefined,
+        });
+        sendJson(res, out.ok ? 200 : 400, out);
+      } else if (pathname === '/admin/api/worker-intel/ai-apply-patch') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const reportId = typeof body.reportId === 'string' ? body.reportId.trim() : '';
+        if (!reportId) {
+          sendJson(res, 400, { error: 'reportId is required.' });
+          return true;
+        }
+        const out = await applyApprovedAiPatch(pool, {
+          reportId,
+          confirmed: body.confirmed === true,
+          approvedBy: 'admin',
+        });
+        sendJson(res, out.ok ? 200 : 400, out);
+      } else if (pathname === '/admin/api/worker-intel/ai-dismiss') {
+        await ensurePlatformTables(pool).catch(() => {});
+        const reportId = typeof body.reportId === 'string' ? body.reportId.trim() : '';
+        if (!reportId) {
+          sendJson(res, 400, { error: 'reportId is required.' });
+          return true;
+        }
+        const dismissed = await dismissAiReport(pool, reportId);
+        sendJson(res, dismissed ? 200 : 404, { ok: dismissed });
       } else if (pathname === '/admin/api/contacts/watch') {
         const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
         const idOrJid = typeof body.idOrJid === 'string' ? body.idOrJid.trim() : '';
@@ -2601,6 +2815,16 @@ export async function handleAdminApiRequest(
           ok: true,
         });
         sendJson(res, 200, { ok: true, featureFlags });
+      } else if (pathname === '/admin/api/memory/consolidate') {
+        const userIdFilter = typeof body.userId === 'string' && body.userId.trim() ? body.userId.trim() : undefined;
+        const result = await runIdleMemoryPdfConsolidation(pool, {
+          userId: userIdFilter,
+          force: body.force !== false,
+          isWorkerBusy: () => manager.isWorkerBusy(),
+          maxPerCycle: 25,
+        });
+        const pdfs = await listMemoryPdfs(pool, { userId: userIdFilter, limit: 80 });
+        sendJson(res, 200, { ...result, pdfs, workerBusy: manager.isWorkerBusy() });
       } else if (pathname === '/admin/api/whatsapp/status') {
         await getWhatsAppStatus(pool, manager, body, res);
       } else if (pathname === '/admin/api/whatsapp/connect') {

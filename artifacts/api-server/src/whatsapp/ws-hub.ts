@@ -374,3 +374,20 @@ export function getWsStats(): { totalClients: number; adminClients: number; verc
     vercelClients,
   };
 }
+
+export function stopWsHub(): void {
+  if (heartbeatTimer) {
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+  for (const c of clients) {
+    try {
+      sendControlFrame(c.socket, 0x8, Buffer.alloc(0));
+      c.socket.destroy();
+    } catch {
+      // ignore
+    }
+  }
+  clients.clear();
+  seenWsNonces.clear();
+}

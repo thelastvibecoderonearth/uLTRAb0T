@@ -4,7 +4,7 @@
 
 # Ultimate Bot — WhatsApp Worker & Admin Console
 
-**Persistent Baileys WhatsApp Multi-Device Worker, Encrypted Single-Database Sync, Multi-Provider AI Router & Installable PWA/WebView Admin App**
+**Persistent Baileys WhatsApp Multi-Device Worker, Automatic Contact & Memory PDF Engine, Token-Optimized OpenRouter AI Router, Shared Neon PostgreSQL Sync & Installable PWA/WebView Admin App**
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?style=for-the-badge&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Node.js](https://img.shields.io/badge/Node.js-ESM_Server-339933?style=for-the-badge&logo=nodedotjs&logoColor=white)](https://nodejs.org/)
@@ -24,111 +24,98 @@
 
 </div>
 
-**Ultimate Bot WhatsApp Worker** (`@workspace/api-server`) is a standalone, always-on Node.js service designed to keep WhatsApp Multi-Device sessions (`@whiskeysockets/baileys`) connected 24/7, share **one single Neon PostgreSQL database** with the main web application (Vercel), and provide a mobile-first, installable **PWA & WebView Admin Console**.
+**Ultimate Bot WhatsApp Worker** (`@workspace/api-server`) is a standalone, always-on Node.js service built to keep WhatsApp Multi-Device sessions (`@whiskeysockets/baileys`) online 24/7, share **one single Neon PostgreSQL database** with your external **Vercel Next.js** application (see [`vercel.md`](./vercel.md)), and run an installable mobile-first **PWA & WebView Admin Console**.
 
 ---
 
 ## Key Capabilities
 
-### 1. WhatsApp Multi-Device Runtime (`session-manager.ts`, `identity-resolver.ts`, `status-service.ts`)
-- **Pairing Code & QR Linking**: Pair an Android or iOS WhatsApp account via **8-character Pairing Code** (automatically normalizing local Kenyan `07XXXXXXXX` numbers to `2547XXXXXXXX`) or **QR Code** rendered directly in the console.
-- **Persistent Session Restoration**: Encrypted Baileys credentials (`bot_connections.encrypted_creds`) and Signal keys (`whatsapp_auth_keys`) are serialized and stored in Neon PostgreSQL so active sessions automatically reconnect on server restart and cleanly survive WhatsApp's post-pairing `515` stream restart handshake.
-- **Baileys 7 LID-to-PN Identity Resolution**: Handles `contacts.upsert`, `contacts.update`, `lid-mapping.update`, `messaging-history.set`, and `signalRepository.lidMapping` to resolve `@lid` senders cleanly without ever fabricating phone numbers for unresolved LIDs.
-- **Priority Status Viewer**: Monitors eligible `status@broadcast` updates per contact preference (`all` / `selected` / `exclude`), filters image/video/text updates, delivers downloads to the owner self-chat, expires updates at 24h, and strictly respects view-once protections.
-- **Per-Chat Queuing & Deduplication**: Incoming messages (`messages.upsert`) are processed sequentially per chat JID and deduplicated in `bot_messages` (`ON CONFLICT DO NOTHING`).
+### 1. WhatsApp Multi-Device & Reliability Engine (`session-manager.ts`, `worker-lease.ts`, `identity-resolver.ts`)
+- **Pairing Code & QR Linking**: Pair any Android or iOS WhatsApp device via **8-character Pairing Code** (automatically normalizing local numbers like `07XXXXXXXX` -> `2547XXXXXXXX`) or **QR Code** rendered directly in the UI.
+- **PostgreSQL Leader Lease (`worker_leader_lease`)**: Atomic server-clock PostgreSQL row locking with a monotonic `fencingToken` guarantees only one active worker manages Baileys sockets across rolling Railway deploys—preventing duplicate `440 connectionReplaced` kicks.
+- **Live Typing While AI Thinks**: Immediately triggers WhatsApp `composing` presence on incoming DMs and eligible groups with a 4-second refresh heartbeat while the AI thinks, optional live streaming message edits, and guaranteed `paused` cleanup.
+- **Zero-Stress Automatic Contact Syncing**: Automatically captures, normalizes, and batch-syncs contacts, chat display names, group participants, and `@lid` <-> `+phone` pairs from live WhatsApp events (`connection.open`, `messaging-history.set`, `chats.upsert`, `group-participants.update`, and `messages.upsert`) with no manual import required (while also supporting optional phonebook / `.vcf` / `.csv` import).
+- **Persistent Session Restoration & Watchdog**: Encrypted Baileys credentials (`bot_connections.encrypted_creds`) and Signal keys (`whatsapp_auth_keys`) stay persisted in Neon so sessions survive restarts and `515` stream handshakes cleanly.
 
-### 2. Interactive `.menu`, Modular Features & AI Router (`menu-router.ts`, `feature-modules.ts`, `ai-router.ts`)
-Once connected to your WhatsApp device, the worker routes commands and conversations per user (`bot_user_settings`):
+### 2. Token-Optimized AI Engine & Idle Memory PDFs (`ai-router.ts`, `ai-selector.ts`, `memory-pdf-service.ts`, `openrouter-*`)
+- **Verified `$0` Free Text Model Routing**: Discovers and health-tests OpenRouter models with controlled low-token checks, prioritizing fast verified free text models (`nvidia/nemotron-3.5-lightning:free`, `google/gemma-4-26b-a4b-it:free`, `liquid/lfm-3-1.7b:free`) and failing over automatically across your saved OpenRouter key pool.
+- **Strict Token & Credit Protection**: Uses complexity-aware history windows (`compactHistoryForComplexity`), concise system prompts, dynamic output `max_tokens` caps, incremental personality updates, and per-user/global spending limits (`4500` input / `450` output defaults).
+- **Idle AI Memory PDF Archiving (`bot_memory_pdfs`)**: When the worker is idle (zero in-flight AI replies and outside the 12s recent-message cooldown), learned contact facts, preferences, mood baselines, and conversation highlights are automatically consolidated into searchable `%PDF-1.4` dossiers in Neon and indexed locally into `bot_knowledge_chunks` (`ai_memory`) using **0 OpenRouter tokens**.
 
-| Trigger / Command | Behavior |
+### 3. Interactive `.menu`, Status Vault, View-Once & Anti-Delete (`menu-router.ts`, `feature-modules.ts`, `status-service.ts`, `vault-service.ts`)
+- **10-Category Interactive `.menu` + `.allmenu`**: Supports compact (`Style 1`) and boxed (`Style 2`) layouts, public/private bot modes, and 88+ WhatsApp commands (`.model`, `.vv`, `.autoview`, `.autoreact`, `.pair`, `.schedule`, `.antilink`, `.weather`, `.poll`, `.sticker`, etc.).
+- **Status Auto-View & Emoji Reactions**: Monitors non-view-once 24h statuses, auto-views or auto-reacts with configurable emojis (`single` / `rotate` / `random`), and logs reaction history.
+- **View-Once & Anti-Delete Vaults**: Captures view-once media (`whatsapp_view_once_items`) and deleted messages/media (`whatsapp_deleted_messages`) to owner chat and the web vaults.
+
+### 4. Single Shared Neon Database (`neon-auth-state.ts`, `platform-schema.ts`)
+This worker shares **one Neon PostgreSQL database** (`DATABASE_URL` / `NEON_DATABASE_URL`) with the Vercel web app (see [`vercel.md`](./vercel.md) and [`VERCEL_UPDATE.md`](./VERCEL_UPDATE.md)):
+
+| Shared Neon Table | Purpose |
 | :--- | :--- |
-| **`.menu`** (or `!help`) | Opens the 9-category interactive menu; reply `1`–`9` for categories or `0` to go back. |
-| **`.status ...`** | Owner-only Status Viewer commands (`list`, `dl`, `watch`, `unwatch`, `all`, `downloads on|off`, `settings`). |
-| **`.schedule`** / **`!remind`** | Schedules one-off, daily, or weekly messages and WhatsApp reminders. |
-| **`.group` / `.tagall` / `.warn` / `.antilink`** | Modular group management, welcome/goodbye greetings, anti-link, and anti-spam flood protection. |
-| **`.weather` / `.calc` / `.tr` / `.poll` / `.sticker`** | Safe math evaluator, Open-Meteo weather, AI translation, native polls, and sticker conversion. |
-| **`!search <query>`** / **`!dl <url>`** | Live DuckDuckGo search grounding and SSRF-safe public media link extraction. |
-| **Natural Chat Messages** | Combines `bot_personalities`, `bot_user_settings`, `bot_contact_profiles` (likes, mood, masked-hurt detection), uploaded docs, and conversation history across priority-ordered **OpenRouter / OpenAI / Groq / DeepSeek / Gemini / Together** failover providers without silent fake fallback copy. |
+| `users`, `sessions`, `subscriptions` | Account verification, active status, and auth tokens |
+| `bot_connections`, `whatsapp_auth_keys` | Multi-tenant WhatsApp sessions and AES-256-GCM encrypted Baileys Signal keys |
+| `whatsapp_lid_mappings`, `whatsapp_contacts` | Auto-synced contact directory, `@lid` <-> `+phone` resolutions, and status watch rules |
+| `bot_memory_pdfs`, `bot_knowledge_docs`, `bot_knowledge_chunks` | Idle-generated AI memory `.pdf` dossiers and local RAG knowledge chunks |
+| `bot_personalities`, `bot_contact_profiles`, `bot_messages` | Structured AI personas, mood/hurt radar, and deduplicated chat history |
+| `whatsapp_status_preferences`, `whatsapp_status_items`, `whatsapp_status_reactions` | 24h status monitoring, auto-view/react preferences, and reaction audit logs |
+| `whatsapp_view_once_items`, `whatsapp_deleted_messages` | Captured view-once media and anti-delete recovery logs |
+| `bot_user_settings`, `bot_scheduled_messages`, `bot_group_warnings`, `bot_failed_messages` | Per-user preferences, scheduled sends, moderation warnings, and retry queue |
+| `openrouter_api_keys`, `ai_providers`, `ai_models`, `ai_usage` | Multi-key OpenRouter pool, health scores, credit budgets, and usage logs |
+| `system_settings`, `worker_jobs`, `worker_integration_history`, `worker_ai_reports` | Worker URL (`worker_config`), `worker_leader_lease`, global `feature_flags`, and Worker Intelligence Center reports |
 
-### 3. Single Shared Neon Database (`neon-auth-state.ts`, `platform-schema.ts`)
-This worker uses **one shared Neon PostgreSQL database** (`NEON_DATABASE_URL`) alongside the main application (see [`VERCEL_UPDATE.md`](./VERCEL_UPDATE.md) for the complete SQL migration and Vercel integration guide):
+### 5. Simplified Admin Console (`/` & `/login`) & Worker Intelligence Center
+- **`GET /login`**: Standalone PIN sign-in with timing-safe verification, rate limiting, and 25-day persistent device sessions (`admin_device_sessions`).
+- **`GET /`**: Guided **Easy 3-Step Control** quick-start bar, **7-Stage Live Health** monitor, **One-Click AI Token-Saver Presets**, **AI Memory PDF Archive** viewer/downloader, **Auto-Synced Contacts** + collapsible phonebook import, **OpenRouter Key Pool & 24h Quota Checker**, and **Worker Intelligence Center** route diagnostics.
 
-| Shared Neon Table | Purpose in Worker |
-| :--- | :--- |
-| `users` & `subscriptions` | Verifies active admin/user accounts and active/trialing subscription status. |
-| `bot_connections` & `whatsapp_auth_keys` | Tracks isolated per-user sessions, connection state, and AES-256-GCM encrypted Baileys Signal keys. |
-| `whatsapp_lid_mappings` & `whatsapp_contacts` | Stores persistent LID-to-phone mappings, normalized contacts, and per-contact status watch modes. |
-| `whatsapp_status_preferences` & `whatsapp_status_items` | Stores Status Viewer monitoring rules and deduplicated 24h non-view-once status history. |
-| `bot_user_settings` & `bot_scheduled_messages` & `bot_group_warnings` | Stores per-user command prefix, module toggles, scheduled messages, and group moderation warnings. |
-| `bot_personalities`, `bot_contact_profiles`, `bot_knowledge_docs`, `bot_messages` | Powers AI personalities, emotion/masked-pain memory, RAG docs, and deduplicated message history. |
-| `ai_providers`, `ai_models`, `ai_usage`, `worker_jobs`, `bot_failed_messages` | Stores encrypted AI provider keys, usage logs, background jobs, and retry queues. |
-
-### 4. Separated Auth (`/login`) & Admin Console (`/`)
-- **`GET /login`**: Standalone Admin Sign-In page protected by server-side rate-limited PIN verification (`WORKER_ADMIN_PIN`), Show/Hide PIN toggle, and a one-time first-run PIN setup form if `WORKER_ADMIN_PIN` is not yet set in environment secrets.
-- **`GET /`**: Redirects unauthenticated visitors (`302`) to `/login`. Once unlocked, renders the full dashboard with:
-  - Live Worker & Neon DB health monitor (`SELECT 1` + active Baileys socket count)
-  - Public HTTPS Worker URL copy card for setting `WHATSAPP_WORKER_URL` in Vercel
-  - Step-by-step architecture & command reference guide
-  - WhatsApp device pairing, reconnection, and session wipe controls
-  - AI Provider manager with auto-populated Base URL / Model presets and field-by-field documentation
-
-### 5. Installable PWA & WebView Support
-- **Web App Manifest** (`/manifest.webmanifest`) with `display: "standalone"` and separate PNG icons:
-  - `/pwa-192x192.png` (`192x192`, `purpose: "any"`)
-  - `/pwa-512x512.png` (`512x512`, `purpose: "any"`)
-  - `/pwa-maskable-512x512.png` (`512x512`, `purpose: "maskable"`)
-  - `/apple-touch-icon.png` (`180x180`, opaque iOS home-screen icon)
-  - `/icon.svg` (vector icon)
-- **Service Worker** (`/service-worker.js`) caches static shell assets and provides offline status handling while keeping `/`, `/login`, `/health`, and `/admin/api/*` network-fresh so auth redirects always stay accurate.
-- **WebView-Ready Cookies**: Over HTTPS, admin sessions issue `HttpOnly; SameSite=None; Secure; Partitioned` cookies so authentication persists seamlessly inside Android `WebView`, iOS `WKWebView`, PWAs, and embedded frames.
+### 6. Installable PWA & WebView Support
+- **Web App Manifest** (`/manifest.webmanifest`) with `display: "standalone"` and PNG icons (`/pwa-192x192.png`, `/pwa-512x512.png`, `/pwa-maskable-512x512.png`, `/apple-touch-icon.png`, `/icon.svg`).
+- **Service Worker** (`/service-worker.js`, `ultimate-bot-shell-v7`) handles offline shell fallback while keeping `/`, `/login`, `/health`, `/admin/api/*`, and `/internal/*` network-fresh.
+- **WebView-Ready Auth**: Issues `HttpOnly; SameSite=None; Secure; Partitioned` cookies over HTTPS alongside `sessionStorage` token fallback for Android `WebView` and iOS `WKWebView`.
 
 ---
 
-## Main App & Worker HTTP API
+## HTTP & WebSocket API Summary
 
-### Public & Admin UI Routes
+> For full Vercel Next.js App Router examples, HMAC signing helpers, SSRF checks, Phonebook Import UI, AI Memory PDF proxy routes, and Neon SQL schemas, see **[`vercel.md`](./vercel.md)** (authoritative) and **[`VERCEL_UPDATE.md`](./VERCEL_UPDATE.md)**.
 
+### Public, Admin & Intelligence Routes
 | Method & Path | Access | Description |
 | :--- | :--- | :--- |
-| `GET` / `HEAD /health` | Public | Runs `SELECT 1` against Neon and returns `{ ok, service, database, activeSessions }`. |
-| `GET /login` | Public | Standalone Admin Sign-In page (redirects to `/` if already signed in). |
-| `GET /` | Session Cookie | Admin Console Dashboard (redirects `302` to `/login` when unauthenticated). |
-| `GET /manifest.webmanifest` | Public | PWA installation manifest. |
-| `GET /service-worker.js` | Public | PWA service worker script. |
-| `GET /admin/api/session` | Public | Returns `{ authenticated, pinConfigured, needsSetup }`. |
-| `POST /admin/api/login` | Public (CSRF-checked) | Verifies `WORKER_ADMIN_PIN` (rate-limited) and sets the `HttpOnly` admin session cookie. |
-| `POST /admin/api/setup-pin` | Public (First-run) | Sets a temporary `scrypt`-hashed PIN only when `WORKER_ADMIN_PIN` is unset. |
-| `POST /admin/api/logout` | Session Cookie | Clears the active admin session cookie. |
-| `GET /admin/api/providers` | Session Cookie | Lists configured AI providers (plaintext API keys are never returned). |
-| `POST /admin/api/providers/save` | Session Cookie | Creates or updates an AI provider with AES-256-GCM encrypted `apiKey`. |
-| `GET` / `POST /admin/api/features*` | Session Cookie | Inspects and toggles global Admin Function Switches (`aiRepliesEnabled`, `autoReplyEnabled`, `interactiveMenuEnabled`, `statusViewerEnabled`, `mediaToolsEnabled`, `groupManagementEnabled`, `schedulingEnabled`, `utilitiesEnabled`, `memoryAndEmotionEnabled`, `flirtFeatureEnabled`, `pairingCodeEnabled`, `qrPairingEnabled`, `maintenanceMode`) persisted in Neon `system_settings`. |
-| `POST /admin/api/whatsapp/*` | Session Cookie | Checks `status` (verifying `creds.registered`), starts `connect` (12s pairing code/QR wait), triggers `reconnect`, or executes `disconnect`. |
+| `GET` / `HEAD /health` | Public | 7-stage worker + Neon DB telemetry (`?keepalive=1` supported) |
+| `GET` / `HEAD /healthz`, `/readyz` | Public | Fast container liveness/readiness probes |
+| `GET /login`, `GET /` | Public / Admin Cookie | Admin PIN login and Operations Console |
+| `GET /internal/worker/manifest` | HMAC (`X-Worker-*`) | Machine-readable route manifest, capabilities & auth contract |
+| `GET /internal/worker/health` | HMAC (`X-Worker-*`) | Full 7-stage telemetry, lease `fencingToken`, queues & WS stats |
+| `POST /internal/worker/diagnostics` | HMAC (`X-Worker-*`) | Non-destructive diagnostic snapshot of lease, sessions & recent errors |
+| `WS /internal/ws` | WS HMAC (`userId`, `ts`, `sig`) | Real-time multi-tenant push stream for Vercel dashboards |
+| `GET` / `POST /admin/api/*` | Admin Session | Admin console REST API (sessions, providers, AI control, memory PDFs, contacts, worker intel, settings, features) |
 
-### Main App Bridge Routes (31 HMAC-SHA256 Signed POST Routes + `/internal/ws`)
+### Authenticated Vercel Bridge Routes (`40` `POST /internal/whatsapp/*` Endpoints)
+All calls require `X-Worker-Timestamp` (±60s) and `X-Worker-Signature` (`HMAC-SHA256(APP_SECRET, "${timestamp}.${rawBody}")`):
 
-Requests from the main Vercel application must include `X-Worker-Timestamp` (13-digit Unix ms within 60 seconds) and `X-Worker-Signature` (`HMAC-SHA256(APP_SECRET, "${timestamp}.${rawBody}")`), plus `/internal/ws?userId=...&ts=...&sig=...` for real-time WebSocket streaming and atomic Neon leader-lease coordination (`worker-lease.ts`) for always-on rolling deploys. See [`VERCEL_UPDATE.md`](./VERCEL_UPDATE.md) for the complete API contract, SQL migration, always-on cron/ensure handlers, and Vercel integration steps:
-
-- Session lifecycle & Always-On: `/connect`, `/reconnect`, `/disconnect`, `/pause`, `/ping`, `/diagnostics`, `/channel/ensure`
-- Messaging & media: `/send`, `/send-media`, `/send-location`, `/send-contact`, `/react`, `/edit`, `/delete`, `/pin`, `/ephemeral`, `/read`, `/presence`, `/poll`, `/status`, `/group/metadata`, `/action`
-- v3.0.0 Platform & Automation: `/contacts/list`, `/contacts/sync`, `/contacts/update`, `/statuses/list`, `/statuses/download`, `/statuses/preferences`, `/settings`, `/schedules`, `/retries`
+- **Session & Always-On**: `/connect`, `/reconnect`, `/disconnect`, `/pause`, `/ping`, `/diagnostics`, `/channel/ensure`
+- **Messaging & Actions**: `/send`, `/send-media`, `/send-location`, `/send-contact`, `/react`, `/edit`, `/delete`, `/pin`, `/ephemeral`, `/read`, `/presence`, `/poll`, `/status`, `/group/metadata`, `/action`
+- **Contacts & AI Memory PDFs**: `/contacts/list`, `/contacts/sync`, `/contacts/update`, `/contacts/import`, `/memory/list`, `/memory/consolidate`, `/memory/pdf`
+- **Statuses, Vaults & Settings**: `/statuses/list`, `/statuses/download`, `/statuses/preferences`, `/statuses/react`, `/statuses/reactions`, `/view-once/list`, `/view-once/save`, `/anti-delete/list`, `/settings`, `/schedules`, `/retries`
 
 ---
 
 ## Environment Variables
 
-Configure these server-side environment secrets (see `.env.example`):
+Configure these server-side environment variables (see `.env.example`):
 
 | Variable | Required | Description |
 | :--- | :--- | :--- |
-| `NEON_DATABASE_URL` | Yes | Connection string for the **single shared Neon PostgreSQL database**. |
-| `APP_SECRET` | Yes | Master secret shared with the main Vercel app (used for AES-256-GCM encryption & HMAC-SHA256 verification). |
-| `WORKER_ADMIN_PIN` | Recommended | 8+ character admin PIN used to unlock `/login`. |
-| `PORT` | Optional | HTTP server bind port (defaults to `3000` on `0.0.0.0`). |
+| `DATABASE_URL` / `NEON_DATABASE_URL` | **Yes** | Shared Neon PostgreSQL connection string (`?sslmode=require`). |
+| `APP_SECRET` | **Yes** | Master secret shared identically with Vercel (AES-256-GCM encryption + HMAC-SHA256 auth). |
+| `WORKER_SIGNING_SECRET` | Optional | Optional dedicated HMAC secret overriding `APP_SECRET` (must match on Vercel & Worker). |
+| `WORKER_ADMIN_PIN` | Recommended | Admin PIN protecting `/login` and `/`. |
+| `PORT` | Optional | HTTP server bind port (defaults to `3000`). |
 | `LOG_LEVEL` | Optional | Pino log level (`trace`, `debug`, `info`, `warn`, `error`, `fatal`, `silent`). |
 
 ---
 
-## Local Development & Commands
+## Local Development & Verification
 
 ```bash
 # 1. Install workspace dependencies
@@ -137,11 +124,13 @@ npm install
 # 2. Typecheck all workspaces
 npm run typecheck
 
-# 3. Build and start in development mode (port 3000)
+# 3. Build production bundle
+npm run build
+
+# 4. Run development server (port 3000)
 npm run dev
 
-# 4. Production build & run
-npm run build
+# 5. Start production bundle
 npm run start
 ```
 
@@ -151,45 +140,52 @@ npm run start
 
 ```text
 .
-├── .env.example                               # Required environment variable keys
-├── package.json                               # npm workspaces root scripts
-├── docs/assets/                               # Animated README banners & flow GIFs
+├── .env.example                               # Required environment variables template
+├── package.json                               # Workspace scripts (typecheck, build, dev, start)
+├── vercel.md                                  # Authoritative Vercel <-> Railway Worker guide
+├── VERCEL_UPDATE.md                           # Full Vercel migration SQL, Auth & UI parity spec
+├── docs/assets/                               # README banner & pipeline diagrams
 ├── artifacts/
-│   ├── api-server/
-│   │   ├── build.mjs                          # esbuild production bundler
-│   │   └── src/
-│   │       ├── index.ts                       # Worker entry point
-│   │       ├── lib/logger.ts                  # Pino logger with safe level normalization
-│   │       └── whatsapp/
-│   │           ├── index.ts                   # HTTP + WebSocket server, PWA routes & 30 HMAC bridge endpoints
-│   │           ├── platform-schema.ts         # Idempotent Neon schema migrations (v3.0.0 tables)
-│   │           ├── identity-resolver.ts       # Baileys 7 LID-to-PN resolver & contact directory
-│   │           ├── status-service.ts          # Privacy-safe Status Viewer & owner chat downloader
-│   │           ├── user-settings.ts           # Per-user bot settings, schedules & group warnings
-│   │           ├── feature-modules.ts         # Moderation, math/weather/translate, stickers & schedules
-│   │           ├── menu-router.ts             # Interactive .menu navigator & command router
-│   │           ├── ws-hub.ts                  # Pure-Node RFC 6455 WebSocket hub (/internal/ws, /admin/ws)
-│   │           ├── admin-page.ts              # Separated /login and / dashboard HTML + Service Worker
-│   │           ├── admin-auth.ts              # Timing-safe PIN auth, rate limiting & WebView cookies
-│   │           ├── admin-api.ts               # Admin REST handlers for WhatsApp fleet, contacts, statuses & settings
-│   │           ├── pwa-icons.ts               # Pure-Node PNG renderer (192, 512, maskable, Apple 180)
-│   │           ├── neon-auth-state.ts         # Serialized Neon Baileys auth state + AES-256-GCM
-│   │           ├── session-manager.ts         # Baileys socket lifecycle, watchdog & multi-session restore
-│   │           └── ai-router.ts               # Commands, emotion radar & AI provider failover pool
-│   └── mockup-sandbox/                        # Workspace UI sandbox package
-├── lib/
-│   ├── db/                                    # Shared Drizzle/pg database package
-│   ├── api-spec/                              # Shared OpenAPI specification
-│   ├── api-zod/                               # Generated Zod validation schemas
-│   └── api-client-react/                      # Generated React Query hooks
-└── scripts/                                   # Workspace utility scripts
+│   └── api-server/
+│       ├── build.mjs                          # esbuild production bundler
+│       ├── tests/                             # Worker reliability, lease, typing, memory PDF & auto-sync tests
+│       └── src/
+│           ├── index.ts                       # Worker HTTP entrypoint
+│           ├── lib/logger.ts                  # Pino logger
+│           └── whatsapp/
+│               ├── index.ts                   # HTTP + WS server, PWA routes & 40 /internal/whatsapp/* endpoints
+│               ├── platform-schema.ts         # Idempotent Neon schema migrations (incl. bot_memory_pdfs)
+│               ├── worker-lease.ts            # PostgreSQL server-time leader lease + fencingToken
+│               ├── worker-manifest.ts         # Signed route manifest & Vercel compatibility contract
+│               ├── worker-meta.ts             # Worker version, instance ID & capability flags
+│               ├── worker-activity.ts         # Bounded telemetry & diagnostic event ring buffer
+│               ├── worker-diagnostics.ts      # 7-stage health & non-destructive diagnostic checks
+│               ├── worker-intelligence.ts     # SSRF-safe remote URL validation & Worker Intel center
+│               ├── worker-ai-engineer.ts      # Deterministic invariants + text-only engineering report
+│               ├── worker-jobs.ts             # Leader-gated WA_* background job queue
+│               ├── session-manager.ts         # Baileys sockets, immediate typing, auto-contact sync & reconnect
+│               ├── neon-auth-state.ts         # Encrypted Neon Baileys auth state (AES-256-GCM)
+│               ├── identity-resolver.ts       # @lid <-> +phone resolution & contact batch sync/import
+│               ├── memory-pdf-service.ts      # Idle %PDF-1.4 contact memory consolidator & local indexer
+│               ├── knowledge-rag.ts           # Local PDF/text chunking & memory retrieval
+│               ├── ai-router.ts               # Token-optimized prompt builder, history compactor & AI execution
+│               ├── ai-selector.ts             # Complexity detection & fast verified free-model ranking
+│               ├── openrouter-catalog.ts      # OpenRouter model catalogue discovery & pricing checks
+│               ├── openrouter-quota.ts        # Multi-key OpenRouter pool, 24h quota checks & credit budgets
+│               ├── openrouter-tester.ts       # Controlled low-token model health probing
+│               ├── openrouter-gateway.ts      # Centralized OpenRouter request & failover gateway
+│               ├── behavior-store.ts          # Incremental personality profiles & emotion/mood tracking
+│               ├── menu-router.ts             # 10-category interactive .menu & command dispatcher
+│               ├── feature-modules.ts         # Moderation, weather/math/translate, stickers & schedules
+│               ├── feature-flags.ts           # Global feature switches persisted in Neon
+│               ├── status-service.ts          # 24h status capture, auto-view & emoji reaction engine
+│               ├── vault-service.ts           # View-once & anti-delete media/text vault storage
+│               ├── user-settings.ts           # Per-user bot mode, prefix, AI overrides & schedules
+│               ├── media-utils.ts             # SSRF-safe media download & buffer helpers
+│               ├── ws-hub.ts                  # RFC 6455 WebSocket hub (/internal/ws, /admin/ws)
+│               ├── pwa-icons.ts               # Pure-Node PNG icon generator
+│               ├── admin-auth.ts              # Timing-safe PIN auth, rate limiting & WebView cookies
+│               ├── admin-api.ts               # Admin console REST API handlers
+│               └── admin-page.ts              # /login, / operations console & PWA service worker
+└── lib/                                       # Shared workspace packages (db, api-spec, api-zod)
 ```
-
----
-
-## Security Safeguards
-
-- **Server-Side Auth & Rate Limiting**: Admin PIN checks are verified strictly on the server with timing-safe comparison and per-client lockout after repeated failures; no credentials are stored in client HTML/JS.
-- **End-to-End Secret Encryption**: WhatsApp auth keys, session credentials, and AI provider API keys are encrypted at rest with AES-256-GCM using `APP_SECRET` and are never returned to the browser.
-- **SQL & SSRF Protection**: Every Neon database query is parameterized, and `!dl` / URL inspection blocks localhost, private IP ranges, and link-local addresses.
-- **Strict Content Security Policy & Cookie Flags**: Admin pages enforce a strict CSP (`default-src 'none'`), CSRF `Origin` + `X-Admin-Request` checks on mutations, and `HttpOnly; SameSite=None; Secure; Partitioned` cookies over HTTPS.

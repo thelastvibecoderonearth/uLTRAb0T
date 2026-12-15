@@ -55,7 +55,7 @@ export const appIconSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
   <circle cx="314" cy="246" r="15" fill="#080b0f"/>
 </svg>`;
 
-export const serviceWorkerScript = `const CACHE_NAME = "ultimate-bot-shell-v5";
+export const serviceWorkerScript = `const CACHE_NAME = "ultimate-bot-shell-v7";
 const STATIC_ASSETS = [
   "/manifest.webmanifest",
   "/pwa-192x192.png",
@@ -1661,6 +1661,45 @@ const sharedStyles = `  <style>
     @media (max-width: 540px) {
       .task-matrix-grid { grid-template-columns: 1fr; }
     }
+    .stage-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .stage-card {
+      padding: 12px 13px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--surface-inset);
+      display: grid;
+      gap: 5px;
+    }
+    .stage-card.ok { border-color: rgba(16, 185, 129, 0.35); background: rgba(16, 185, 129, 0.06); }
+    .stage-card.warn { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.06); }
+    .stage-card-title { font-size: 12.5px; font-weight: 700; color: var(--text); }
+    .stage-card-sub { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
+    .diff-pre {
+      margin: 10px 0 0;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: #070a0e;
+      color: #cbd5e1;
+      font: 12px/1.5 var(--font-mono);
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .intel-report-card {
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface-inset);
+      display: grid;
+      gap: 8px;
+    }
+    .intel-report-card + .intel-report-card { margin-top: 10px; }
   </style>`;
 
 const brandLogoSvg = `<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -2184,6 +2223,10 @@ ${sharedStyles}
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/><circle cx="9" cy="7" r="2" fill="currentColor"/><circle cx="15" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="17" r="2" fill="currentColor"/></svg>
             <span>Features &amp; Users</span>
           </button>
+          <button type="button" class="nav-btn" data-nav-tab="worker-intel">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>Worker Intel</span>
+          </button>
           <button type="button" class="nav-btn" data-nav-tab="logs">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
             <span>Live Logs</span>
@@ -2267,6 +2310,22 @@ ${sharedStyles}
               <span class="kpi-label">System Health</span>
               <strong id="kpi-runtime" class="kpi-val">—</strong>
               <span id="kpi-runtime-sub" class="kpi-sub">Checking database…</span>
+            </div>
+          </div>
+
+          <div class="panel" aria-label="Quick setup and shortcuts" style="margin-bottom:18px">
+            <div class="panel-head">
+              <div>
+                <h2>Easy 3-Step Control</h2>
+                <p class="panel-copy">Everything runs automatically once WhatsApp is linked. Contacts sync on their own and AI saves learned user facts into PDFs whenever idle.</p>
+              </div>
+              <span class="ai-badge ok">AUTO SYNC &amp; MEMORY ON</span>
+            </div>
+            <div class="btn-row">
+              <button id="qa-go-whatsapp" class="btn-sm btn-primary" type="button">1. Link WhatsApp</button>
+              <button id="qa-go-workers" class="btn-sm" type="button">2. AI Saver &amp; Keys</button>
+              <button id="qa-go-persona" class="btn-sm" type="button">3. Personality &amp; Memory PDFs</button>
+              <button id="qa-go-contacts" class="btn-sm btn-ghost" type="button">Contacts &amp; Statuses</button>
             </div>
           </div>
 
@@ -2511,6 +2570,11 @@ ${sharedStyles}
               <strong>Quota Guard Active:</strong> Checking OpenRouter live account quota…
             </div>
 
+            <div class="btn-row" style="margin:10px 0 14px">
+              <button id="preset-ultra-saver" class="btn-sm btn-primary" type="button">One-Click: Ultra Token Saver (Fast Free Text)</button>
+              <button id="preset-balanced-free" class="btn-sm" type="button">One-Click: Balanced Free Pool</button>
+            </div>
+
             <div class="switch-grid" style="margin-bottom:14px">
               <div class="switch-card">
                 <div class="switch-copy">
@@ -2619,15 +2683,15 @@ ${sharedStyles}
               </div>
               <div class="field">
                 <label for="ctrl-max-in-tokens">Max Input Tokens / Request</label>
-                <input id="ctrl-max-in-tokens" type="number" min="800" max="64000" step="200" value="6000">
+                <input id="ctrl-max-in-tokens" type="number" min="800" max="64000" step="200" value="4500">
               </div>
               <div class="field">
                 <label for="ctrl-max-out-tokens">Default Max Output Tokens / Reply</label>
-                <input id="ctrl-max-out-tokens" type="number" min="120" max="4096" step="50" value="600">
+                <input id="ctrl-max-out-tokens" type="number" min="120" max="4096" step="50" value="450">
               </div>
               <div class="field">
                 <label for="ctrl-summarize-every">Summarize Chat Every N Messages</label>
-                <input id="ctrl-summarize-every" type="number" min="6" max="60" step="1" value="14">
+                <input id="ctrl-summarize-every" type="number" min="6" max="60" step="1" value="12">
               </div>
             </div>
 
@@ -3114,10 +3178,10 @@ ${sharedStyles}
                 <div class="switch-card">
                   <div class="switch-copy">
                     <div class="switch-title">
-                      <span>Show "Typing..." (0.5s Human Delay)</span>
+                      <span>Show "Typing..." While AI Thinks</span>
                       <span id="beh-typing-badge" class="switch-state on">ON</span>
                     </div>
-                    <div class="switch-desc">Shows the live WhatsApp typing indicator and pauses ~0.5s before sending so replies feel natural.</div>
+                    <div class="switch-desc">Shows WhatsApp's live "typing…" bubble immediately while the AI thinks (works in private chats and groups).</div>
                   </div>
                   <label class="switch-control" aria-label="Show typing like a real person">
                     <input id="beh-human-typing" type="checkbox" checked>
@@ -3302,6 +3366,35 @@ ${sharedStyles}
             </div>
           </div>
 
+          <div class="panel" aria-label="AI Memory PDFs consolidated when idle">
+            <div class="panel-head">
+              <div>
+                <h2>AI Memory PDFs (Auto-Saved When Idle)</h2>
+                <p class="panel-copy">When the bot isn't busy replying, it saves what it learned about each person into compact searchable PDF dossiers in Neon so future replies remember details without wasting extra AI tokens.</p>
+              </div>
+              <div class="btn-row" style="margin-top:0">
+                <span id="memory-pdfs-meta" class="meta-inline">0 PDFs saved</span>
+                <button id="consolidate-memory-pdfs-btn" class="btn-sm btn-primary" type="button">Consolidate Memory PDFs Now</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Contact</th>
+                    <th>Facts Saved</th>
+                    <th>PDF Size</th>
+                    <th>Updated</th>
+                    <th class="th-right">Download</th>
+                  </tr>
+                </thead>
+                <tbody id="memory-pdfs-tbody">
+                  <tr><td colspan="5" style="text-align:center;padding:20px;color:var(--text-muted)">Memory PDFs generate automatically whenever the worker is idle.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <div class="panel" aria-label="Scheduled WhatsApp reminders">
             <div class="panel-head">
               <div>
@@ -3431,10 +3524,33 @@ ${sharedStyles}
             <div class="panel-head">
               <div>
                 <h2>Saved Contacts &amp; Phone Numbers</h2>
-                <p class="panel-copy">Matches WhatsApp privacy IDs (<code>@lid</code>) to real phone numbers automatically whenever WhatsApp shares them.</p>
+                <p class="panel-copy"><strong>Automatic Sync Active:</strong> Contacts, chats, group participants, and WhatsApp privacy IDs (<code>@lid</code>) sync automatically from WhatsApp with zero manual steps.</p>
               </div>
               <span id="dir-contacts-meta" class="meta-inline">0 contacts</span>
             </div>
+
+            <details class="doc-details" style="margin-bottom:14px">
+              <summary><span>Optional: Import Extra Contacts From Phonebook / .vcf / .csv</span><span id="phone-import-support">Toggle ▾</span></summary>
+              <div class="form-grid" style="margin-top:12px">
+                <div class="field">
+                  <label for="import-default-cc">Default Country Code</label>
+                  <input id="import-default-cc" maxlength="6" value="254" placeholder="254">
+                </div>
+                <div class="field">
+                  <label for="import-contacts-file">Upload .vcf (vCard) or .csv</label>
+                  <input id="import-contacts-file" type="file" accept=".vcf,.vcard,.csv,.txt,text/vcard,text/csv,text/plain">
+                </div>
+                <div class="field full">
+                  <label for="import-contacts-paste">Or Paste Contacts (e.g. <code>Alice, +254712345678</code> one per line)</label>
+                  <textarea id="import-contacts-paste" rows="3" placeholder="John Doe, +254712345678&#10;Jane Smith, 0722000111"></textarea>
+                </div>
+              </div>
+              <div class="actions">
+                <button id="pick-phone-contacts-btn" class="btn-sm btn-primary" type="button">Pick From Phone Contacts</button>
+                <button id="import-paste-contacts-btn" class="btn-sm" type="button">Import Uploaded / Pasted Contacts</button>
+              </div>
+              <div id="phone-import-notice" class="notice" role="status" aria-live="polite"></div>
+            </details>
 
             <div class="table-toolbar">
               <div class="segmented" id="dir-res-filter" role="tablist" aria-label="Filter contacts">
@@ -3766,6 +3882,174 @@ ${sharedStyles}
           </div>
         </section>
 
+        <!-- VIEW 4.8: WORKER INTELLIGENCE CENTER -->
+        <section id="sec-worker-intel" class="section-view" data-tab-section="worker-intel">
+          <div class="view-header">
+            <div>
+              <h1>Worker Intelligence Center</h1>
+              <p class="view-sub">Connect, discover, benchmark, and verify the Railway Baileys worker, inspect all 7 operational stages, explore signed endpoints safely, and review text-only engineering diagnostics.</p>
+            </div>
+            <div class="view-actions">
+              <button id="intel-refresh-btn" class="btn-sm" type="button">Refresh Telemetry</button>
+              <button id="intel-discover-btn" class="btn-sm btn-primary" type="button">Discover Routes</button>
+              <button id="intel-run-diag-btn" class="btn-sm" type="button">Run Safe Tests</button>
+            </div>
+          </div>
+
+          <!-- A. WORKER CONNECTION -->
+          <div class="panel" aria-label="Worker Connection Manager">
+            <div class="panel-head">
+              <div>
+                <h2>A. Worker Connection</h2>
+                <p class="panel-copy">Configure the external HTTPS Railway worker base URL (SSRF-verified) or inspect this live worker runtime, HMAC authentication, and contract compatibility.</p>
+              </div>
+              <span id="intel-conn-badge" class="ai-badge accent">Checking…</span>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label for="intel-worker-url">Railway Worker Base URL (HTTPS)</label>
+                <input id="intel-worker-url" type="url" placeholder="https://your-worker.up.railway.app">
+              </div>
+              <div class="field">
+                <label for="intel-worker-label">Environment Label</label>
+                <input id="intel-worker-label" maxlength="80" placeholder="Railway Production Worker">
+              </div>
+            </div>
+            <div class="actions">
+              <button id="intel-save-url-btn" class="btn-sm btn-primary" type="button">Save &amp; Auto-Verify</button>
+              <button id="intel-test-conn-btn" class="btn-sm" type="button">Test Connection</button>
+              <button id="intel-reconnect-diag-btn" class="btn-sm" type="button">Reconnect Diagnostics</button>
+            </div>
+            <div class="kv-list" style="margin-top:12px">
+              <div class="kv-row"><span>Worker Target / Instance</span><strong id="intel-meta-target" class="tabular">—</strong></div>
+              <div class="kv-row"><span>Version &amp; Manifest</span><strong id="intel-meta-version" class="tabular">—</strong></div>
+              <div class="kv-row"><span>Last Health Check</span><strong id="intel-meta-verified" class="tabular">—</strong></div>
+              <div class="kv-row"><span>Last Auth / Error Note</span><strong id="intel-meta-error">—</strong></div>
+            </div>
+            <div id="intel-conn-notice" class="notice" role="status" aria-live="polite"></div>
+          </div>
+
+          <!-- B. LIVE HEALTH (7 STAGES) -->
+          <div class="panel" aria-label="Live Worker 7-Stage Health">
+            <div class="panel-head">
+              <div>
+                <h2>B. Live Health (Differentiated 7-Stage Pipeline)</h2>
+                <p class="panel-copy">HTTP process liveness never implies WhatsApp connectivity. Each stage is verified independently from runtime, PostgreSQL server time, lease fencing, and Baileys socket events.</p>
+              </div>
+              <span id="intel-lease-badge" class="meta-inline">Lease unknown</span>
+            </div>
+            <div id="intel-stages-grid" class="stage-grid"></div>
+            <div class="kpi-grid" style="margin-top:14px;margin-bottom:0">
+              <div class="kpi-cell">
+                <span class="kpi-label">Active Lease &amp; Fencing</span>
+                <strong id="intel-kpi-lease" class="kpi-val">—</strong>
+                <span id="intel-kpi-lease-sub" class="kpi-sub">DB server clock</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">WhatsApp Sessions</span>
+                <strong id="intel-kpi-sessions" class="kpi-val">—</strong>
+                <span id="intel-kpi-sessions-sub" class="kpi-sub">Connected vs desired</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Queues &amp; Messages</span>
+                <strong id="intel-kpi-queues" class="kpi-val">—</strong>
+                <span id="intel-kpi-queues-sub" class="kpi-sub">Jobs · due retries</span>
+              </div>
+              <div class="kpi-cell">
+                <span class="kpi-label">Uptime &amp; Memory</span>
+                <strong id="intel-kpi-memory" class="kpi-val">—</strong>
+                <span id="intel-kpi-memory-sub" class="kpi-sub">RSS / Heap · heartbeat</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- C. ROUTE EXPLORER -->
+          <div class="panel" aria-label="Autonomous Route Explorer">
+            <div class="panel-head">
+              <div>
+                <h2>C. Route Explorer &amp; Compatibility Matrix</h2>
+                <p class="panel-copy">Compares discovered worker routes against <code>VERCEL_ROUTE_CONTRACT</code>. Only <strong>READ SAFE</strong> endpoints can be probed here; stateful WhatsApp write routes are protected.</p>
+              </div>
+              <span id="intel-route-summary" class="meta-inline">0 routes</span>
+            </div>
+            <div class="table-toolbar">
+              <div class="segmented" id="intel-route-filter" role="tablist" aria-label="Filter routes">
+                <button type="button" class="active" data-intel-rfilter="all">All</button>
+                <button type="button" data-intel-rfilter="read_only_safe">Read-Safe Only</button>
+                <button type="button" data-intel-rfilter="compatible">Compatible</button>
+                <button type="button" data-intel-rfilter="issues">Missing / Mismatch</button>
+              </div>
+              <input id="intel-route-search" class="table-search" type="search" placeholder="Filter by path, method, or category…">
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Method &amp; Path</th>
+                    <th>Auth &amp; Safety</th>
+                    <th>Compatibility</th>
+                    <th>Notes</th>
+                    <th class="th-right">Safe Probe</th>
+                  </tr>
+                </thead>
+                <tbody id="intel-routes-tbody">
+                  <tr><td colspan="5" style="text-align:center;padding:22px;color:var(--text-muted)">Click "Discover Routes" to populate route telemetry.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- D. AI ENGINEERING REPORT -->
+          <div class="panel" aria-label="AI Engineering Diagnostics">
+            <div class="panel-head">
+              <div>
+                <h2>D. AI Engineering Report (Text-Only Reasoning)</h2>
+                <p class="panel-copy">Runs zero-credit deterministic invariant checks first, with optional text-only OpenRouter architecture review and explicit human-approved patch staging.</p>
+              </div>
+              <span id="intel-ai-badge" class="meta-inline">0 reports</span>
+            </div>
+            <div class="form-grid">
+              <div class="field full">
+                <label for="intel-ai-hint">Optional Specific Concern / Issue Hint</label>
+                <input id="intel-ai-hint" maxlength="280" placeholder="e.g. Check reconnect backoff behavior on 440 replaced errors">
+              </div>
+            </div>
+            <div class="actions">
+              <button id="intel-ai-analyze-btn" class="btn-sm btn-primary" type="button">Analyze With AI (Text Only)</button>
+              <button id="intel-det-audit-btn" class="btn-sm" type="button">Deterministic Audit (0 Credits)</button>
+            </div>
+            <div id="intel-ai-notice" class="notice" role="status" aria-live="polite"></div>
+            <div id="intel-reports-list" style="margin-top:14px"></div>
+          </div>
+
+          <!-- E. INTEGRATION HISTORY -->
+          <div class="panel" aria-label="Integration History">
+            <div class="panel-head">
+              <div>
+                <h2>E. Integration History</h2>
+                <p class="panel-copy">Sanitized Neon audit log of URL updates, route discoveries, compatibility runs, AI engineering reports, and applied patches.</p>
+              </div>
+              <span id="intel-history-meta" class="meta-inline">0 events</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Event</th>
+                    <th>Status</th>
+                    <th>Target</th>
+                    <th>Summary</th>
+                  </tr>
+                </thead>
+                <tbody id="intel-history-tbody">
+                  <tr><td colspan="5" style="text-align:center;padding:20px;color:var(--text-muted)">No integration events recorded yet.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
         <!-- VIEW 5: HELP -->
         <section id="sec-guide" class="section-view" data-tab-section="guide">
           <div class="view-header">
@@ -3813,7 +4097,7 @@ ${sharedStyles}
             <ul class="doc-list">
               <li><strong>Copy Your Server Address:</strong> Copy the link from the Home screen and set it as <code>WHATSAPP_WORKER_URL</code> in Vercel.</li>
               <li><strong>Keep Your Database &amp; Secret Matching:</strong> Make sure Vercel and this server share the same database and secret key.</li>
-              <li><strong>Full Setup Steps:</strong> See <code>VERCEL_UPDATE.md</code> for complete instructions if you update your website.</li>
+              <li><strong>Full Setup Steps:</strong> See <code>vercel.md</code> in the repository root for complete integration instructions.</li>
             </ul>
           </div>
         </section>
@@ -3847,6 +4131,10 @@ ${sharedStyles}
     <button type="button" class="bottom-tab" data-nav-tab="platform">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg>
       <span>Features</span>
+    </button>
+    <button type="button" class="bottom-tab" data-nav-tab="worker-intel">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+      <span>Intel</span>
     </button>
     <button type="button" class="bottom-tab" data-nav-tab="logs">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg>
@@ -3891,6 +4179,7 @@ ${sharedPwaScript}
       workers: "AI Models",
       persona: "Bot Personality",
       platform: "Features & Users",
+      "worker-intel": "Worker Intel",
       logs: "Live Logs",
       guide: "Help"
     };
@@ -4017,6 +4306,8 @@ ${sharedPwaScript}
     let adminWsReconnectTimer = null;
     let adminWsAttempts = 0;
     let contactProfiles = [];
+    let memoryPdfs = [];
+    let memoryWorkerBusy = false;
     let contactMoodFilter = "all";
     let editingContactId = null;
     let behaviorConfig = null;
@@ -4137,7 +4428,7 @@ ${sharedPwaScript}
     }
 
     function setActiveTab(tabName, updateHash) {
-      const valid = new Set(["overview", "whatsapp", "contacts", "workers", "persona", "platform", "logs", "guide"]);
+      const valid = new Set(["overview", "whatsapp", "contacts", "workers", "persona", "platform", "worker-intel", "logs", "guide"]);
       activeTab = valid.has(tabName) ? tabName : "overview";
       document.querySelectorAll("[data-tab-section]").forEach((sec) => {
         sec.classList.toggle("active", sec.getAttribute("data-tab-section") === activeTab);
@@ -4174,6 +4465,10 @@ ${sharedPwaScript}
     if ($("ov-open-logs")) $("ov-open-logs").addEventListener("click", () => setActiveTab("logs", true));
     if ($("ov-open-fleet")) $("ov-open-fleet").addEventListener("click", () => setActiveTab("whatsapp", true));
     if ($("ov-open-contacts")) $("ov-open-contacts").addEventListener("click", () => setActiveTab("contacts", true));
+    if ($("qa-go-whatsapp")) $("qa-go-whatsapp").addEventListener("click", () => setActiveTab("whatsapp", true));
+    if ($("qa-go-workers")) $("qa-go-workers").addEventListener("click", () => setActiveTab("workers", true));
+    if ($("qa-go-persona")) $("qa-go-persona").addEventListener("click", () => setActiveTab("persona", true));
+    if ($("qa-go-contacts")) $("qa-go-contacts").addEventListener("click", () => setActiveTab("contacts", true));
 
     $("url").textContent = workerUrl;
     $("url-label").textContent = isPreview ? "Preview / Active Worker Endpoint" : "Public HTTPS Worker Endpoint";
@@ -6992,16 +7287,99 @@ ${sharedPwaScript}
       }
     }
 
+    function renderMemoryPdfsTable() {
+      const tbody = $("memory-pdfs-tbody");
+      const meta = $("memory-pdfs-meta");
+      if (!tbody) return;
+      if (meta) {
+        meta.textContent = memoryPdfs.length + " PDF(s) saved" + (memoryWorkerBusy ? " · Worker busy" : " · Idle auto-save ready");
+      }
+      tbody.replaceChildren();
+      if (!memoryPdfs.length) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.style.textAlign = "center";
+        td.style.padding = "20px";
+        td.style.color = "var(--text-muted)";
+        td.textContent = "No AI memory PDFs consolidated yet. Click Consolidate Memory PDFs Now or wait for idle sync.";
+        tr.append(td);
+        tbody.append(tr);
+        return;
+      }
+      for (const pdf of memoryPdfs) {
+        const tr = document.createElement("tr");
+        const tdWho = document.createElement("td");
+        const titleEl = document.createElement("div");
+        titleEl.style.fontWeight = "600";
+        titleEl.textContent = pdf.contactName || pdf.title || "Contact";
+        const subEl = document.createElement("div");
+        subEl.style.fontSize = "11.5px";
+        subEl.style.color = "var(--text-muted)";
+        subEl.textContent = String(pdf.remoteJid || "").split("@")[0];
+        tdWho.append(titleEl, subEl);
+
+        const tdFacts = document.createElement("td");
+        tdFacts.textContent = String(pdf.factsCount || 0) + " facts";
+
+        const tdSize = document.createElement("td");
+        const kb = Math.max(1, Math.round(Number(pdf.byteSize || 0) / 1024));
+        tdSize.textContent = kb + " KB";
+
+        const tdWhen = document.createElement("td");
+        tdWhen.style.fontSize = "12px";
+        tdWhen.style.color = "var(--text-muted)";
+        tdWhen.textContent = pdf.lastConsolidatedAt ? new Date(pdf.lastConsolidatedAt).toLocaleString() : "Just now";
+
+        const tdAct = document.createElement("td");
+        tdAct.className = "td-right";
+        const dlLink = document.createElement("a");
+        dlLink.className = "btn-sm";
+        dlLink.href = "/admin/api/memory/pdf?id=" + encodeURIComponent(pdf.id);
+        dlLink.textContent = "Download PDF";
+        tdAct.append(dlLink);
+
+        tr.append(tdWho, tdFacts, tdSize, tdWhen, tdAct);
+        tbody.append(tr);
+      }
+    }
+
     async function loadBehaviorAndContacts() {
       if (navigator.onLine === false) return;
       try {
         const data = await api("/admin/api/behavior");
         if (data.config) applyBehaviorToForm(data.config);
         contactProfiles = Array.isArray(data.contacts) ? data.contacts : [];
+        memoryPdfs = Array.isArray(data.memoryPdfs) ? data.memoryPdfs : [];
+        memoryWorkerBusy = Boolean(data.workerBusy);
         scheduledReminders = Array.isArray(data.reminders) ? data.reminders : [];
         renderContactsTable();
+        renderMemoryPdfsTable();
         renderRemindersList();
       } catch {}
+    }
+
+    if ($("consolidate-memory-pdfs-btn")) {
+      $("consolidate-memory-pdfs-btn").addEventListener("click", async function () {
+        setButtonLoading(this, true, "Saving PDFs…");
+        try {
+          const res = await api("/admin/api/memory/consolidate", {
+            method: "POST",
+            body: { force: true }
+          });
+          memoryPdfs = Array.isArray(res.pdfs) ? res.pdfs : memoryPdfs;
+          memoryWorkerBusy = Boolean(res.workerBusy);
+          renderMemoryPdfsTable();
+          showToast(
+            "Memory PDFs synced: " + (res.updated || 0) + " updated, " + (res.skippedUnchanged || 0) + " already up to date.",
+            false
+          );
+        } catch (err) {
+          showToast(err.message || "Could not consolidate memory PDFs.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Consolidate Memory PDFs Now");
+        }
+      });
     }
 
     if ($("beh-human-typing")) {
@@ -7877,8 +8255,10 @@ ${sharedPwaScript}
       { id: "nav-workers", label: "Go to AI Models & Keys", group: "Page", run: () => setActiveTab("workers", true) },
       { id: "nav-persona", label: "Go to Bot Personality & Emotions", group: "Page", run: () => setActiveTab("persona", true) },
       { id: "nav-platform", label: "Go to Features & User Controls", group: "Page", run: () => setActiveTab("platform", true) },
+      { id: "nav-worker-intel", label: "Go to Worker Intelligence Center", group: "Page", run: () => setActiveTab("worker-intel", true) },
       { id: "nav-logs", label: "Go to Live Logs", group: "Page", run: () => setActiveTab("logs", true) },
       { id: "nav-guide", label: "Go to Help & Commands", group: "Page", run: () => setActiveTab("guide", true) },
+      { id: "act-intel-diag", label: "Run Worker Safe Diagnostics", group: "Action", run: () => { setActiveTab("worker-intel", true); if ($("intel-run-diag-btn")) $("intel-run-diag-btn").click(); } },
       { id: "act-ping", label: "Check All WhatsApp Bots Now", group: "Action", run: () => $("ping-all-bots-btn").click() },
       { id: "act-refresh", label: "Refresh Everything", group: "Action", run: () => runFullRefresh($("refresh")) },
       { id: "act-new-ai", label: "Add New AI Model", group: "Action", run: () => $("new-provider").click() },
@@ -8964,6 +9344,54 @@ ${sharedPwaScript}
     if ($("ai-ctrl-contract-filter")) $("ai-ctrl-contract-filter").addEventListener("change", renderAiRegistryTable);
     if ($("ai-ctrl-search")) $("ai-ctrl-search").addEventListener("input", renderAiRegistryTable);
 
+    async function applyAiControlPreset(presetName, btnEl, defaultLabel) {
+      clearNotice("ai-ctrl-notice");
+      setButtonLoading(btnEl, true, "Applying…");
+      try {
+        const isUltra = presetName === "ultra_saver";
+        const res = await api("/admin/api/ai-control/settings", {
+          method: "POST",
+          body: {
+            freeOnlyMode: true,
+            allowPaidFallback: false,
+            textOnlyMode: true,
+            singleModelLock: false,
+            autoSelectEnabled: true,
+            useOpenRouterFreeRouter: true,
+            responseCacheEnabled: true,
+            autoSummarizeEnabled: true,
+            summarizeEveryMessages: isUltra ? 10 : 12,
+            maxInputTokensPerRequest: isUltra ? 3600 : 4500,
+            maxOutputTokensDefault: isUltra ? 320 : 450,
+            testFrequencyMinutes: 1440,
+            maxTestsPerCycle: 1
+          }
+        });
+        notice(
+          "ai-ctrl-notice",
+          (isUltra ? "Applied Ultra Token Saver preset" : "Applied Balanced Free Pool preset") +
+            " (Free-Only ON · Text-Only ON · Cache ON · Max Out: " + (res.config ? res.config.maxOutputTokensDefault : 320) + ").",
+          false
+        );
+        showToast("Updated AI preset", false);
+        await loadAiControlState();
+      } catch (err) {
+        notice("ai-ctrl-notice", err.message || "Could not apply preset.", true);
+      } finally {
+        setButtonLoading(btnEl, false, null, defaultLabel);
+      }
+    }
+    if ($("preset-ultra-saver")) {
+      $("preset-ultra-saver").addEventListener("click", function () {
+        void applyAiControlPreset("ultra_saver", this, "One-Click: Ultra Token Saver (Fast Free Text)");
+      });
+    }
+    if ($("preset-balanced-free")) {
+      $("preset-balanced-free").addEventListener("click", function () {
+        void applyAiControlPreset("balanced_free", this, "One-Click: Balanced Free Pool");
+      });
+    }
+
     if ($("ctrl-save-btn")) {
       $("ctrl-save-btn").addEventListener("click", async function () {
         clearNotice("ai-ctrl-notice");
@@ -8988,9 +9416,9 @@ ${sharedPwaScript}
               useOpenRouterFreeRouter: $("ctrl-free-router") ? $("ctrl-free-router").checked : true,
               responseCacheEnabled: $("ctrl-response-cache") ? $("ctrl-response-cache").checked : true,
               autoSummarizeEnabled: $("ctrl-auto-summarize") ? $("ctrl-auto-summarize").checked : true,
-              summarizeEveryMessages: numOr("ctrl-summarize-every", 14),
-              maxInputTokensPerRequest: numOr("ctrl-max-in-tokens", 6000),
-              maxOutputTokensDefault: numOr("ctrl-max-out-tokens", 600),
+              summarizeEveryMessages: numOr("ctrl-summarize-every", 12),
+              maxInputTokensPerRequest: numOr("ctrl-max-in-tokens", 4500),
+              maxOutputTokensDefault: numOr("ctrl-max-out-tokens", 450),
               globalDailyBudgetUsd: numOr("ctrl-daily-usd", 0.5),
               globalMonthlyBudgetUsd: numOr("ctrl-monthly-usd", 5.0),
               globalDailyRequestCap: numOr("ctrl-daily-req-cap", 2500),
@@ -9151,6 +9579,679 @@ ${sharedPwaScript}
       });
     }
 
+    /* ===== PHONE CONTACTS IMPORT (.vcf / .csv / Contact Picker API) ===== */
+    (function initPhoneContactsImport() {
+      const supportEl = $("phone-import-support");
+      const hasContactPicker = Boolean(navigator.contacts && typeof navigator.contacts.select === "function");
+      if (supportEl) {
+        supportEl.textContent = hasContactPicker
+          ? "Phone picker + .vcf/.csv ready"
+          : "Use .vcf/.csv upload or paste (picker is Chrome Android only)";
+      }
+
+      function parseVcfContacts(text) {
+        const blocks = String(text || "").split(/BEGIN:VCARD/i);
+        const list = [];
+        for (const block of blocks) {
+          if (!block || !/END:VCARD/i.test(block)) continue;
+          const unfolded = block.replace(/\\r\\n[ \\t]/g, "").replace(/\\n[ \\t]/g, "");
+          const lines = unfolded.split(/\\r?\\n/);
+          let fn = "";
+          const tels = [];
+          for (const rawLine of lines) {
+            const idx = rawLine.indexOf(":");
+            if (idx === -1) continue;
+            const key = rawLine.slice(0, idx).toUpperCase();
+            const val = rawLine.slice(idx + 1).trim();
+            if (!val) continue;
+            if (key === "FN" || key.startsWith("FN;")) {
+              fn = val;
+            } else if (key === "TEL" || key.startsWith("TEL;")) {
+              tels.push(val);
+            }
+          }
+          for (const tel of tels) {
+            list.push({ name: fn || undefined, phone: tel });
+          }
+        }
+        return list;
+      }
+
+      function parseDelimitedOrTextContacts(text) {
+        const trimmed = String(text || "").trim();
+        if (!trimmed) return [];
+        if (/BEGIN:VCARD/i.test(trimmed)) return parseVcfContacts(trimmed);
+        const lines = trimmed.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
+        const out = [];
+        for (const line of lines) {
+          if (/^name[,;\\t]/i.test(line) && /phone|tel|number/i.test(line)) continue;
+          const parts = line.split(/[,;\\t|]/).map((s) => s.trim().replace(/^["']|["']$/g, ""));
+          if (parts.length >= 2) {
+            const p0HasDigits = (parts[0].replace(/\\D/g, "").length >= 7) && !/[a-z]/i.test(parts[0]);
+            const phone = p0HasDigits ? parts[0] : parts[1];
+            const name = p0HasDigits ? parts[1] : parts[0];
+            if (phone) out.push({ name: name || undefined, phone });
+          } else {
+            const digits = line.replace(/\\D/g, "");
+            if (digits.length >= 7) out.push({ phone: line });
+          }
+        }
+        return out;
+      }
+
+      async function submitImportedContacts(contacts, sourceLabel) {
+        clearNotice("phone-import-notice");
+        const userId = selectedDirectoryUserId || ($("dir-user-select") ? $("dir-user-select").value : "");
+        if (!userId) {
+          notice("phone-import-notice", "Select a user in the dropdown at the top first.", true);
+          return;
+        }
+        if (!Array.isArray(contacts) || contacts.length === 0) {
+          notice("phone-import-notice", "No valid phone numbers were found in " + sourceLabel + ".", true);
+          return;
+        }
+        const user = platformUsers.find((u) => u.id === userId);
+        const defaultCountryCode = ($("import-default-cc") ? $("import-default-cc").value : "254").replace(/\\D/g, "") || "254";
+        const out = await api("/admin/api/contacts/import", {
+          method: "POST",
+          body: {
+            userId,
+            sessionId: user && user.sessionId ? user.sessionId : undefined,
+            defaultCountryCode,
+            contacts: contacts.slice(0, 500)
+          }
+        });
+        const msg =
+          "Imported from " + sourceLabel + ": " +
+          String(out.imported || 0) + " added, " +
+          String(out.updated || 0) + " updated, " +
+          String(out.skipped || 0) + " skipped.";
+        notice("phone-import-notice", msg, false);
+        showToast(msg, false);
+        await loadDirectoryContacts();
+      }
+
+      if ($("pick-phone-contacts-btn")) {
+        $("pick-phone-contacts-btn").addEventListener("click", async function () {
+          clearNotice("phone-import-notice");
+          if (!hasContactPicker) {
+            notice("phone-import-notice", "Native phone contact picker requires Chrome/WebView on Android over HTTPS. On iPhone or desktop, upload a .vcf file or paste numbers below.", true);
+            return;
+          }
+          setButtonLoading(this, true, "Opening phonebook…");
+          try {
+            const picked = await navigator.contacts.select(["name", "tel"], { multiple: true });
+            const flattened = [];
+            for (const item of (picked || [])) {
+              const displayName = Array.isArray(item.name) && item.name[0] ? String(item.name[0]).trim() : undefined;
+              const tels = Array.isArray(item.tel) ? item.tel : [];
+              for (const tel of tels) {
+                if (tel) flattened.push({ name: displayName, phone: String(tel) });
+              }
+            }
+            await submitImportedContacts(flattened, "phone contact picker");
+          } catch (err) {
+            notice("phone-import-notice", (err && err.message) || "Contact picker cancelled or unavailable.", true);
+          } finally {
+            setButtonLoading(this, false, null, "Pick From Phone Contacts");
+          }
+        });
+      }
+
+      if ($("import-contacts-file")) {
+        $("import-contacts-file").addEventListener("change", async function () {
+          const file = this.files && this.files[0];
+          if (!file) return;
+          if (file.size > 2 * 1024 * 1024) {
+            notice("phone-import-notice", "Contacts file exceeds 2 MB limit.", true);
+            return;
+          }
+          const text = await file.text();
+          const parsed = parseDelimitedOrTextContacts(text);
+          if ($("import-contacts-paste") && parsed.length > 0) {
+            $("import-contacts-paste").value = parsed.slice(0, 120).map((c) => (c.name ? (c.name + ", " + c.phone) : c.phone)).join("\\n");
+          }
+          try {
+            await submitImportedContacts(parsed, file.name);
+          } catch (err) {
+            notice("phone-import-notice", err.message || "Could not import contacts file.", true);
+          }
+        });
+      }
+
+      if ($("import-paste-contacts-btn")) {
+        $("import-paste-contacts-btn").addEventListener("click", async function () {
+          const raw = $("import-contacts-paste") ? $("import-contacts-paste").value : "";
+          const parsed = parseDelimitedOrTextContacts(raw);
+          setButtonLoading(this, true, "Importing…");
+          try {
+            await submitImportedContacts(parsed, "pasted list");
+          } catch (err) {
+            notice("phone-import-notice", err.message || "Could not import contacts.", true);
+          } finally {
+            setButtonLoading(this, false, null, "Import Uploaded / Pasted Contacts");
+          }
+        });
+      }
+    })();
+
+    /* ===== WORKER INTELLIGENCE CENTER ===== */
+    let workerIntelState = null;
+    let intelRouteFilter = "all";
+    const intelRouteTestResults = new Map();
+
+    function renderWorkerIntelState() {
+      if (!workerIntelState) return;
+      const cfg = workerIntelState.config || {};
+      const disc = workerIntelState.discovery || {};
+      const health = disc.health || workerIntelState.localTelemetry || {};
+      const stages = health.stateStages || {
+        workerProcessOnline: true,
+        databaseConnected: Boolean(workerIntelState.localTelemetry),
+        workerLeaseAcquired: Boolean(workerIntelState.localTelemetry && workerIntelState.localTelemetry.workerLeaseAcquired),
+        whatsappSessionInitialized: false,
+        whatsappAuthenticated: false,
+        whatsappConnected: false,
+        messageProcessingOperational: false
+      };
+
+      if ($("intel-worker-url") && document.activeElement !== $("intel-worker-url")) {
+        $("intel-worker-url").value = cfg.workerUrl || "";
+      }
+      if ($("intel-worker-label") && document.activeElement !== $("intel-worker-label")) {
+        $("intel-worker-label").value = cfg.label || "Railway Production Worker";
+      }
+
+      const overall = disc.overallStatus || (stages.workerLeaseAcquired && stages.databaseConnected ? "healthy" : "degraded");
+      if ($("intel-conn-badge")) {
+        $("intel-conn-badge").className = "ai-badge " + (overall === "healthy" ? "ok" : overall === "degraded" ? "warn" : "err");
+        $("intel-conn-badge").textContent = overall.toUpperCase();
+      }
+      if ($("intel-meta-target")) {
+        $("intel-meta-target").textContent = (disc.targetUrl || cfg.workerUrl || "self://127.0.0.1") + " · " + (workerIntelState.instanceId || "");
+      }
+      if ($("intel-meta-version")) {
+        const cs = disc.compatibilitySummary || {};
+        $("intel-meta-version").textContent =
+          "v" + (disc.workerVersion || workerIntelState.workerVersion || "—") +
+          " · " + (cs.compatible || 0) + "/" + (cs.totalChecked || 0) + " contract routes OK";
+      }
+      if ($("intel-meta-verified")) {
+        $("intel-meta-verified").textContent = disc.checkedAt ? new Date(disc.checkedAt).toLocaleString() : (cfg.lastVerifiedAt ? new Date(cfg.lastVerifiedAt).toLocaleString() : "Never");
+      }
+      if ($("intel-meta-error")) {
+        $("intel-meta-error").textContent = Array.isArray(disc.errors) && disc.errors.length ? disc.errors.join(" | ") : "No transport or HMAC auth errors";
+      }
+
+      const stageDefs = [
+        ["workerProcessOnline", "1. Process Online", "HTTP server listening"],
+        ["databaseConnected", "2. Neon Database", "PostgreSQL reachable"],
+        ["workerLeaseAcquired", "3. Worker Lease", "Exclusive leader lock"],
+        ["whatsappSessionInitialized", "4. WA Initialized", "Baileys socket allocated"],
+        ["whatsappAuthenticated", "5. WA Authenticated", "Registered creds valid"],
+        ["whatsappConnected", "6. WA Connected", "Live WhatsApp link open"],
+        ["messageProcessingOperational", "7. Message Pipeline", "Inbound/outbound active"]
+      ];
+      if ($("intel-stages-grid")) {
+        $("intel-stages-grid").innerHTML = stageDefs.map(([k, title, sub]) => {
+          const active = Boolean(stages[k]);
+          return (
+            '<div class="stage-card ' + (active ? "ok" : "warn") + '">' +
+              '<div style="display:flex;justify-content:space-between;gap:8px;align-items:center">' +
+                '<span class="stage-card-title">' + escHtml(title) + "</span>" +
+                '<span class="ai-badge ' + (active ? "ok" : "warn") + '">' + (active ? "ACTIVE" : "IDLE / OFF") + "</span>" +
+              "</div>" +
+              '<span class="stage-card-sub">' + escHtml(sub) + "</span>" +
+            "</div>"
+          );
+        }).join("");
+      }
+
+      const leaseObj = health.lease || workerIntelState.leaseOwner || {};
+      const sessionsObj = health.sessions || (workerIntelState.localTelemetry && workerIntelState.localTelemetry.sessions) || {};
+      const queuesObj = health.queues || {};
+      const msgObj = health.messageProcessing || {};
+      const memObj = workerIntelState.memory || health.memory || {};
+      const uptimeSec = Number(health.uptimeSec || 0);
+
+      if ($("intel-lease-badge")) {
+        $("intel-lease-badge").textContent = leaseObj.ownerId ? ("Owner: " + leaseObj.ownerId + " · Token #" + (leaseObj.fencingToken || 0)) : "No lease owner";
+      }
+      if ($("intel-kpi-lease")) {
+        $("intel-kpi-lease").textContent = stages.workerLeaseAcquired ? ("LEADER #" + (leaseObj.fencingToken || 0)) : "STANDBY";
+      }
+      if ($("intel-kpi-lease-sub")) {
+        $("intel-kpi-lease-sub").textContent = leaseObj.expiresAtIso ? ("Expires " + new Date(leaseObj.expiresAtIso).toLocaleTimeString()) : "No expiry info";
+      }
+      if ($("intel-kpi-sessions")) {
+        $("intel-kpi-sessions").textContent = String(sessionsObj.connected || 0) + " / " + String(sessionsObj.desired || 0);
+      }
+      if ($("intel-kpi-sessions-sub")) {
+        $("intel-kpi-sessions-sub").textContent = "Reconnecting: " + String(sessionsObj.reconnecting || 0) + " · Degraded: " + String(sessionsObj.degraded || 0);
+      }
+      if ($("intel-kpi-queues")) {
+        $("intel-kpi-queues").textContent = String(queuesObj.pendingJobs || 0) + " jobs · " + String(queuesObj.pendingOutboundDue || 0) + " due";
+      }
+      if ($("intel-kpi-queues-sub")) {
+        $("intel-kpi-queues-sub").textContent = "In: " + String(msgObj.inboundTotal || 0) + " · Out: " + String(msgObj.outboundTotal || 0);
+      }
+      if ($("intel-kpi-memory")) {
+        $("intel-kpi-memory").textContent = String(memObj.rssMb || 0) + " MB RSS";
+      }
+      if ($("intel-kpi-memory-sub")) {
+        $("intel-kpi-memory-sub").textContent = "Heap: " + String(memObj.heapUsedMb || 0) + " MB · Up " + Math.floor(uptimeSec / 60) + "m";
+      }
+
+      renderWorkerIntelRoutes();
+      renderWorkerIntelReports();
+      renderWorkerIntelHistory();
+    }
+
+    function renderWorkerIntelRoutes() {
+      const tbody = $("intel-routes-tbody");
+      if (!tbody || !workerIntelState) return;
+      const disc = workerIntelState.discovery || {};
+      const items = Array.isArray(disc.routeCompatibility) && disc.routeCompatibility.length
+        ? disc.routeCompatibility
+        : (workerIntelState.manifestRoutes || []).map((r) => ({
+            id: r.id,
+            path: r.path,
+            method: r.method,
+            auth: r.auth,
+            category: r.category,
+            safety: r.safety,
+            compatibility: "compatible",
+            notes: r.summary
+          }));
+
+      const q = ($("intel-route-search") ? $("intel-route-search").value : "").trim().toLowerCase();
+      const filtered = items.filter((r) => {
+        if (intelRouteFilter === "read_only_safe" && r.safety !== "read_only_safe") return false;
+        if (intelRouteFilter === "compatible" && r.compatibility !== "compatible") return false;
+        if (intelRouteFilter === "issues" && r.compatibility === "compatible") return false;
+        if (q) {
+          const hay = (r.path + " " + r.method + " " + (r.category || "") + " " + (r.notes || "")).toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      if ($("intel-route-summary")) {
+        const cs = disc.compatibilitySummary || {};
+        $("intel-route-summary").textContent =
+          String(items.length) + " routes · " + String(cs.compatible || items.length) + " compatible · " + String(cs.missing || 0) + " missing";
+      }
+
+      tbody.replaceChildren();
+      if (!filtered.length) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = '<td colspan="5" style="text-align:center;padding:22px;color:var(--text-muted)">No routes match the current filter.</td>';
+        tbody.append(tr);
+        return;
+      }
+
+      for (const r of filtered) {
+        const probe = intelRouteTestResults.get(r.id);
+        const tr = document.createElement("tr");
+
+        const tdPath = document.createElement("td");
+        tdPath.innerHTML = '<span class="ai-badge accent">' + escHtml(r.method) + "</span> <code>" + escHtml(r.path) + "</code>";
+
+        const tdAuth = document.createElement("td");
+        tdAuth.innerHTML =
+          '<span class="ai-badge">' + escHtml(r.auth) + "</span> " +
+          (r.safety === "read_only_safe"
+            ? '<span class="ai-badge ok">READ SAFE</span>'
+            : '<span class="ai-badge warn">WRITE GUARD</span>');
+
+        const tdCompat = document.createElement("td");
+        const cCls = r.compatibility === "compatible" ? "ok" : r.compatibility === "missing" || r.compatibility === "incompatible" ? "err" : "warn";
+        tdCompat.innerHTML = '<span class="ai-badge ' + cCls + '">' + escHtml(String(r.compatibility || "compatible").toUpperCase()) + "</span>";
+
+        const tdNotes = document.createElement("td");
+        tdNotes.style.fontSize = "12.5px";
+        tdNotes.textContent = probe
+          ? ((probe.ok ? "PASS " : "FAIL ") + (probe.status ? ("HTTP " + probe.status + " ") : "") + "(" + probe.latencyMs + "ms): " + probe.summary)
+          : (r.notes || "");
+        if (probe) tdNotes.style.color = probe.ok ? "#34d399" : "var(--danger-text)";
+
+        const tdAct = document.createElement("td");
+        tdAct.className = "th-right";
+        if (r.safety === "read_only_safe" && r.method !== "WS") {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn-sm";
+          btn.textContent = "Test";
+          btn.addEventListener("click", async () => {
+            setButtonLoading(btn, true, "…");
+            try {
+              const wUrl = $("intel-worker-url") ? $("intel-worker-url").value.trim() : "";
+              const res = await api("/admin/api/worker-intel/test-route", {
+                method: "POST",
+                body: { routeId: r.id, path: r.path, method: r.method, workerUrl: wUrl || undefined }
+              });
+              intelRouteTestResults.set(r.id, res.result);
+              renderWorkerIntelRoutes();
+            } catch (err) {
+              showToast(err.message || "Route probe failed", true);
+            } finally {
+              setButtonLoading(btn, false, null, "Test");
+            }
+          });
+          tdAct.append(btn);
+        } else {
+          tdAct.innerHTML = '<span style="font-size:12px;color:var(--text-dim)">Protected</span>';
+        }
+
+        tr.append(tdPath, tdAuth, tdCompat, tdNotes, tdAct);
+        tbody.append(tr);
+      }
+    }
+
+    function renderWorkerIntelReports() {
+      const box = $("intel-reports-list");
+      if (!box || !workerIntelState) return;
+      const reports = Array.isArray(workerIntelState.reports) ? workerIntelState.reports : [];
+      if ($("intel-ai-badge")) {
+        const openCount = reports.filter((r) => r.status === "open" || r.status === "patch_ready").length;
+        $("intel-ai-badge").textContent = String(openCount) + " open · " + String(reports.length) + " total";
+      }
+
+      box.replaceChildren();
+      if (!reports.length) {
+        const empty = document.createElement("p");
+        empty.style.color = "var(--text-muted)";
+        empty.style.fontSize = "13.5px";
+        empty.textContent = 'No engineering reports generated yet. Run "Deterministic Audit (0 Credits)" or "Analyze With AI (Text Only)" above.';
+        box.append(empty);
+        return;
+      }
+
+      for (const rep of reports) {
+        const card = document.createElement("div");
+        card.className = "intel-report-card";
+        const sevCls = rep.severity === "critical" || rep.severity === "high" ? "err" : rep.severity === "medium" ? "warn" : "ok";
+        const stCls = rep.status === "applied" ? "ok" : rep.status === "patch_ready" ? "accent" : rep.status === "dismissed" ? "" : "warn";
+
+        const head = document.createElement("div");
+        head.style.display = "flex";
+        head.style.flexWrap = "wrap";
+        head.style.justifyContent = "space-between";
+        head.style.gap = "8px";
+        head.innerHTML =
+          '<strong style="font-size:14.5px">' + escHtml(rep.title) + "</strong>" +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap">' +
+            '<span class="ai-badge ' + sevCls + '">' + escHtml(String(rep.severity).toUpperCase()) + "</span>" +
+            '<span class="ai-badge ' + stCls + '">' + escHtml(String(rep.status).toUpperCase()) + "</span>" +
+            (rep.modelUsed ? ('<span class="ai-badge">' + escHtml(rep.modelUsed) + "</span>") : "") +
+          "</div>";
+
+        const cause = document.createElement("div");
+        cause.style.fontSize = "13px";
+        cause.style.color = "var(--text-secondary)";
+        cause.textContent = "Root Cause: " + rep.rootCause;
+
+        const fix = document.createElement("div");
+        fix.style.fontSize = "12.5px";
+        fix.style.color = "var(--text-muted)";
+        fix.textContent = "Recommended Fix: " + rep.recommendedFix + (Array.isArray(rep.affectedFiles) && rep.affectedFiles.length ? (" · Files: " + rep.affectedFiles.join(", ")) : "");
+
+        card.append(head, cause, fix);
+
+        if (rep.patchDiff) {
+          const pre = document.createElement("pre");
+          pre.className = "diff-pre";
+          pre.textContent = rep.patchDiff;
+          card.append(pre);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        actions.style.marginTop = "4px";
+
+        if (rep.status !== "applied" && rep.status !== "dismissed") {
+          if (!rep.patchDiff) {
+            const genBtn = document.createElement("button");
+            genBtn.type = "button";
+            genBtn.className = "btn-sm";
+            genBtn.textContent = "Generate Patch (Text AI)";
+            genBtn.addEventListener("click", async () => {
+              setButtonLoading(genBtn, true, "Drafting…");
+              try {
+                const res = await api("/admin/api/worker-intel/ai-generate-patch", {
+                  method: "POST",
+                  body: { reportId: rep.id }
+                });
+                notice("intel-ai-notice", res.ok ? "Patch staged for your review below." : (res.error || "Could not stage patch."), !res.ok);
+                await loadWorkerIntelState();
+              } catch (err) {
+                notice("intel-ai-notice", err.message || "Patch generation failed.", true);
+              } finally {
+                setButtonLoading(genBtn, false, null, "Generate Patch (Text AI)");
+              }
+            });
+            actions.append(genBtn);
+          } else {
+            const applyBtn = document.createElement("button");
+            applyBtn.type = "button";
+            applyBtn.className = "btn-sm btn-primary";
+            applyBtn.textContent = "Approve & Apply Patch";
+            applyBtn.addEventListener("click", async () => {
+              if (!applyBtn.dataset.confirmPending) {
+                applyBtn.dataset.confirmPending = "1";
+                applyBtn.textContent = "Click Again to Confirm Apply";
+                setTimeout(() => {
+                  delete applyBtn.dataset.confirmPending;
+                  applyBtn.textContent = "Approve & Apply Patch";
+                }, 4000);
+                return;
+              }
+              setButtonLoading(applyBtn, true, "Applying…");
+              try {
+                const res = await api("/admin/api/worker-intel/ai-apply-patch", {
+                  method: "POST",
+                  body: { reportId: rep.id, confirmed: true }
+                });
+                notice("intel-ai-notice", res.message || "Patch applied.", !res.ok);
+                showToast(res.ok ? "Approved patch applied" : "Patch failed", !res.ok);
+                await loadWorkerIntelState();
+              } catch (err) {
+                notice("intel-ai-notice", err.message || "Patch apply failed.", true);
+              } finally {
+                setButtonLoading(applyBtn, false, null, "Approve & Apply Patch");
+              }
+            });
+            actions.append(applyBtn);
+          }
+
+          const disBtn = document.createElement("button");
+          disBtn.type = "button";
+          disBtn.className = "btn-sm btn-ghost";
+          disBtn.textContent = "Dismiss";
+          disBtn.addEventListener("click", async () => {
+            try {
+              await api("/admin/api/worker-intel/ai-dismiss", { method: "POST", body: { reportId: rep.id } });
+              await loadWorkerIntelState();
+            } catch {}
+          });
+          actions.append(disBtn);
+        }
+
+        if (actions.childElementCount > 0) card.append(actions);
+        box.append(card);
+      }
+    }
+
+    function renderWorkerIntelHistory() {
+      const tbody = $("intel-history-tbody");
+      if (!tbody || !workerIntelState) return;
+      const list = Array.isArray(workerIntelState.history) ? workerIntelState.history : [];
+      if ($("intel-history-meta")) $("intel-history-meta").textContent = String(list.length) + " events";
+      tbody.replaceChildren();
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:20px;color:var(--text-muted)">No integration events recorded yet.</td></tr>';
+        return;
+      }
+      for (const h of list) {
+        const tr = document.createElement("tr");
+        const stCls = h.overallStatus === "healthy" ? "ok" : h.overallStatus === "degraded" ? "warn" : h.overallStatus === "offline" || h.overallStatus === "auth_error" ? "err" : "";
+        tr.innerHTML =
+          '<td class="tabular">' + escHtml(new Date(h.createdAt).toLocaleString()) + "</td>" +
+          '<td><code>' + escHtml(h.eventType) + "</code></td>" +
+          '<td><span class="ai-badge ' + stCls + '">' + escHtml(String(h.overallStatus || "unknown").toUpperCase()) + "</span></td>" +
+          '<td style="font-size:12px">' + escHtml(h.workerUrl || "self") + (h.workerVersion ? (" (v" + escHtml(h.workerVersion) + ")") : "") + "</td>" +
+          '<td style="font-size:12.5px">' + escHtml(h.summary) + "</td>";
+        tbody.append(tr);
+      }
+    }
+
+    async function loadWorkerIntelState() {
+      try {
+        workerIntelState = await api("/admin/api/worker-intel/state");
+        renderWorkerIntelState();
+      } catch {
+        // Ignore transient offline errors on background poll
+      }
+    }
+
+    document.querySelectorAll("[data-intel-rfilter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        intelRouteFilter = btn.getAttribute("data-intel-rfilter") || "all";
+        document.querySelectorAll("[data-intel-rfilter]").forEach((b) => b.classList.toggle("active", b === btn));
+        renderWorkerIntelRoutes();
+      });
+    });
+    if ($("intel-route-search")) $("intel-route-search").addEventListener("input", renderWorkerIntelRoutes);
+
+    if ($("intel-refresh-btn")) {
+      $("intel-refresh-btn").addEventListener("click", async function () {
+        setButtonLoading(this, true, "Refreshing…");
+        try {
+          await loadWorkerIntelState();
+        } finally {
+          setButtonLoading(this, false, null, "Refresh Telemetry");
+        }
+      });
+    }
+
+    if ($("intel-save-url-btn")) {
+      $("intel-save-url-btn").addEventListener("click", async function () {
+        clearNotice("intel-conn-notice");
+        const workerUrl = $("intel-worker-url") ? $("intel-worker-url").value.trim() : "";
+        const label = $("intel-worker-label") ? $("intel-worker-label").value.trim() : "";
+        setButtonLoading(this, true, "Verifying…");
+        try {
+          const res = await api("/admin/api/worker-intel/save-url", { method: "POST", body: { workerUrl, label } });
+          notice("intel-conn-notice", "Saved URL & verified worker (" + ((res.discovery && res.discovery.overallStatus) || "checked") + ").", false);
+          showToast("Saved & verified worker URL", false);
+          await loadWorkerIntelState();
+        } catch (err) {
+          notice("intel-conn-notice", err.message || "Could not save/verify worker URL.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Save & Auto-Verify");
+        }
+      });
+    }
+
+    async function runIntelDiscoverAction(btn, label) {
+      clearNotice("intel-conn-notice");
+      const workerUrl = $("intel-worker-url") ? $("intel-worker-url").value.trim() : "";
+      setButtonLoading(btn, true, "Checking…");
+      try {
+        const res = await api("/admin/api/worker-intel/discover", { method: "POST", body: { workerUrl: workerUrl || undefined } });
+        const d = res.discovery || {};
+        notice(
+          "intel-conn-notice",
+          "Discovery status: " + (d.overallStatus || "unknown") + " (" +
+            ((d.compatibilitySummary && d.compatibilitySummary.compatible) || 0) + " compatible routes).",
+          !res.ok
+        );
+        await loadWorkerIntelState();
+      } catch (err) {
+        notice("intel-conn-notice", err.message || "Worker discovery failed.", true);
+      } finally {
+        setButtonLoading(btn, false, null, label);
+      }
+    }
+
+    if ($("intel-discover-btn")) {
+      $("intel-discover-btn").addEventListener("click", function () { void runIntelDiscoverAction(this, "Discover Routes"); });
+    }
+    if ($("intel-test-conn-btn")) {
+      $("intel-test-conn-btn").addEventListener("click", function () { void runIntelDiscoverAction(this, "Test Connection"); });
+    }
+
+    if ($("intel-reconnect-diag-btn")) {
+      $("intel-reconnect-diag-btn").addEventListener("click", async function () {
+        clearNotice("intel-conn-notice");
+        const workerUrl = $("intel-worker-url") ? $("intel-worker-url").value.trim() : "";
+        setButtonLoading(this, true, "Testing sockets…");
+        try {
+          const res = await api("/admin/api/worker-intel/reconnect-diagnostics", { method: "POST", body: { workerUrl: workerUrl || undefined } });
+          const ps = res.pingSweep || {};
+          notice("intel-conn-notice", "Reconnect diagnostics: " + (ps.alive || 0) + " alive, " + (ps.recovered || 0) + " recovered, " + (ps.failed || 0) + " failed.", false);
+          await loadWorkerIntelState();
+        } catch (err) {
+          notice("intel-conn-notice", err.message || "Reconnect diagnostics failed.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Reconnect Diagnostics");
+        }
+      });
+    }
+
+    if ($("intel-run-diag-btn")) {
+      $("intel-run-diag-btn").addEventListener("click", async function () {
+        clearNotice("intel-ai-notice");
+        const workerUrl = $("intel-worker-url") ? $("intel-worker-url").value.trim() : "";
+        setButtonLoading(this, true, "Running safe tests…");
+        try {
+          const res = await api("/admin/api/worker-intel/run-diagnostics", { method: "POST", body: { workerUrl: workerUrl || undefined } });
+          const st = res.safeTests || {};
+          for (const r of (st.results || [])) {
+            intelRouteTestResults.set(r.routeId, r);
+          }
+          notice("intel-ai-notice", "Safe diagnostics finished: " + (st.passedCount || 0) + " passed, " + (st.failedCount || 0) + " failed (unsigned 401 guard=" + (st.unsignedRejectionPassed ? "PASS" : "FAIL") + ").", Boolean(st.failedCount));
+          await loadWorkerIntelState();
+        } catch (err) {
+          notice("intel-ai-notice", err.message || "Safe diagnostics failed.", true);
+        } finally {
+          setButtonLoading(this, false, null, "Run Safe Tests");
+        }
+      });
+    }
+
+    async function runIntelEngineeringAction(btn, useOpenRouter, origLabel) {
+      clearNotice("intel-ai-notice");
+      const workerUrl = $("intel-worker-url") ? $("intel-worker-url").value.trim() : "";
+      const issueHint = $("intel-ai-hint") ? $("intel-ai-hint").value.trim() : "";
+      setButtonLoading(btn, true, useOpenRouter ? "Analyzing (Text AI)…" : "Auditing (0 credits)…");
+      try {
+        const res = await api("/admin/api/worker-intel/ai-analyze", {
+          method: "POST",
+          body: { workerUrl: workerUrl || undefined, useOpenRouter, issueHint: issueHint || undefined }
+        });
+        notice(
+          "intel-ai-notice",
+          "Engineering audit saved " + ((res.savedReports && res.savedReports.length) || 0) + " report(s)" +
+            (res.usedAi ? (" via " + res.modelUsed) : " (0-credit deterministic engine)") +
+            (res.aiError ? (" · " + res.aiError) : ""),
+          false
+        );
+        await loadWorkerIntelState();
+      } catch (err) {
+        notice("intel-ai-notice", err.message || "Engineering analysis failed.", true);
+      } finally {
+        setButtonLoading(btn, false, null, origLabel);
+      }
+    }
+
+    if ($("intel-ai-analyze-btn")) {
+      $("intel-ai-analyze-btn").addEventListener("click", function () { void runIntelEngineeringAction(this, true, "Analyze With AI (Text Only)"); });
+    }
+    if ($("intel-det-audit-btn")) {
+      $("intel-det-audit-btn").addEventListener("click", function () { void runIntelEngineeringAction(this, false, "Deterministic Audit (0 Credits)"); });
+    }
+
     hydrateFromLocalStorage();
     setActiveTab(activeTab, false);
     connectAdminWebSocket();
@@ -9165,6 +10266,7 @@ ${sharedPwaScript}
       loadPlatformUsers(),
       loadQueuesDirectory(),
       loadGlobalFeatureFlags(),
+      loadWorkerIntelState(),
     ]);
     setInterval(autosaveTick, 2000);
     setInterval(() => {

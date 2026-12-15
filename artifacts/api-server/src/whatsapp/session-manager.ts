@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import makeWASocket, {
   Browsers,
+  Contact,
   DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
   downloadMediaMessage,
@@ -509,10 +510,107 @@ export class WhatsAppSessionManager {
   private lastKeepAliveStatus: KeepAliveSweepResult | null = null;
   private watchdogRunning = false;
   private lastStatusPurgeAt = 0;
-  private leasePaused = false;
+  private leasePaused = true;
+  private fencingToken = 0;
   private shuttingDown = false;
+  private messagesInboundTotal = 0;
+  private messagesOutboundTotal = 0;
+  private lastInboundAt: string | null = null;
+  private lastOutboundAt: string | null = null;
+  private lastWatchdogAt: string | null = null;
+  private lastErrorAt: string | null = null;
+  private lastErrorMessage: string | null = null;
+  private inFlightAiReplies = 0;
+  private lastInboundWorkAt = 0;
+  private autoContactQueue = new Map<
+    string,
+    { userId: string; sessionId: string; sock: WASocket; items: Map<string, Partial<Contact>> }
+  >();
+  private autoContactTimers = new Map<string, NodeJS.Timeout>();
+  private lastOpenContactSyncAt = new Map<string, number>();
 
   constructor(private readonly pool: Pool) {}
+
+  public isWorkerBusy(): boolean {
+    return this.inFlightAiReplies > 0 || Date.now() - this.lastInboundWorkAt < 12_000;
+  }
+
+  private queueAutoContactSync(params: {
+    userId: string;
+    sessionId: string;
+    sock: WASocket;
+    items: Array<Partial<Contact>>;
+  }) {
+    if (!params.items.length || this.manualDisconnects.has(params.sessionId)) return;
+    let bucket = this.autoContactQueue.get(params.sessionId);
+    if (!bucket) {
+      bucket = {
+        userId: params.userId,
+        sessionId: params.sessionId,
+        sock: params.sock,
+        items: new Map<string, Partial<Contact>>(),
+      };
+      this.autoContactQueue.set(params.sessionId, bucket);
+    }
+    bucket.sock = params.sock;
+    for (const item of params.items) {
+      const key = String(item.id || item.lid || item.phoneNumber || '').trim();
+      if (!key || key === 'status@broadcast' || key.endsWith('@newsletter') || key.endsWith('@broadcast')) continue;
+      const prev = bucket.items.get(key) || {};
+      bucket.items.set(key, {
+        ...prev,
+        ...item,
+        name: item.name || prev.name,
+        notify: item.notify || prev.notify,
+        verifiedName: item.verifiedName || prev.verifiedName,
+        lid: item.lid || prev.lid,
+        phoneNumber: item.phoneNumber || prev.phoneNumber,
+      });
+    }
+    if (bucket.items.size >= 60) {
+      void this.flushAutoContactSync(params.sessionId);
+      return;
+    }
+    if (!this.autoContactTimers.has(params.sessionId)) {
+      const t = setTimeout(() => {
+        this.autoContactTimers.delete(params.sessionId);
+        void this.flushAutoContactSync(params.sessionId);
+      }, 1_800);
+      t.unref();
+      this.autoContactTimers.set(params.sessionId, t);
+    }
+  }
+
+  private async flushAutoContactSync(sessionId: string): Promise<void> {
+    const existingTimer = this.autoContactTimers.get(sessionId);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.autoContactTimers.delete(sessionId);
+    }
+    const bucket = this.autoContactQueue.get(sessionId);
+    if (!bucket || bucket.items.size === 0) return;
+    this.autoContactQueue.delete(sessionId);
+    if (this.sockets.get(sessionId) !== bucket.sock || this.manualDisconnects.has(sessionId)) return;
+
+    const batch = Array.from(bucket.items.values());
+    await ensurePlatformTables(this.pool).catch(() => {});
+    const res = await syncWhatsAppContacts(this.pool, {
+      userId: bucket.userId,
+      sessionId: bucket.sessionId,
+      contacts: batch,
+      source: 'auto_whatsapp_sync',
+      sock: bucket.sock,
+    }).catch(() => ({ synced: 0, mappedPairs: 0 }));
+
+    if (res.synced > 0 || res.mappedPairs > 0) {
+      publishWorkerEvent({
+        type: 'contact.updated',
+        userId: bucket.userId,
+        sessionId: bucket.sessionId,
+        payload: { source: 'auto_whatsapp_sync', ...res },
+      });
+    }
+  }
 
   private rememberRecentMessage(sessionId: string, msg: WAMessage) {
     const id = msg.key?.id;
@@ -988,6 +1086,56 @@ export class WhatsAppSessionManager {
       intervalMs: BOT_KEEPALIVE_INTERVAL_MS,
       running: Boolean(this.keepAliveInFlight),
       lastSweep: this.lastKeepAliveStatus,
+    };
+  }
+
+  setLeadershipState(hasLease: boolean, fencingToken?: number): void {
+    this.leasePaused = !hasLease;
+    if (typeof fencingToken === 'number' && Number.isFinite(fencingToken)) {
+      this.fencingToken = fencingToken;
+    }
+  }
+
+  getReliabilityTelemetry() {
+    const leaseHeld = !this.leasePaused;
+    const connected = this.openSocketCount();
+    const reconnecting = this.connectingSessionIds().length;
+    return {
+      leaseHeld,
+      workerLeaseAcquired: leaseHeld,
+      fencingToken: this.fencingToken,
+      shuttingDown: this.shuttingDown,
+      desiredSessions: this.desiredSessions.size,
+      initializedSockets: this.sockets.size,
+      authenticatedSockets: this.authenticatedSessions.size,
+      connectedSockets: connected,
+      reconnectingCount: reconnecting,
+      sessions: {
+        desired: this.desiredSessions.size,
+        initialized: this.sockets.size,
+        authenticated: this.authenticatedSessions.size,
+        connected,
+        reconnecting,
+      },
+      stateStages: {
+        workerProcessOnline: !this.shuttingDown,
+        workerLeaseAcquired: leaseHeld,
+        whatsappSessionInitialized: this.sockets.size > 0 || this.desiredSessions.size > 0,
+        whatsappAuthenticated: this.authenticatedSessions.size > 0,
+        whatsappConnected: connected > 0,
+      },
+      pendingTimers: this.timers.size,
+      inFlightStarts: this.sessionStarts.size,
+      watchdogActive: Boolean(this.watchdogTimer),
+      watchdogRunning: this.watchdogRunning,
+      lastWatchdogAt: this.lastWatchdogAt,
+      keepAlive: this.getKeepAliveStatus(),
+      messagesInboundTotal: this.messagesInboundTotal,
+      messagesOutboundTotal: this.messagesOutboundTotal,
+      lastInboundAt: this.lastInboundAt,
+      lastOutboundAt: this.lastOutboundAt,
+      lastErrorAt: this.lastErrorAt,
+      lastErrorMessage: this.lastErrorMessage,
     };
   }
 
@@ -1594,6 +1742,7 @@ export class WhatsAppSessionManager {
   private async runWatchdogTick() {
     if (this.shuttingDown || this.leasePaused || this.watchdogRunning) return;
     this.watchdogRunning = true;
+    this.lastWatchdogAt = new Date().toISOString();
     const now = Date.now();
     try {
       let dbQueryOk = false;
@@ -2032,7 +2181,7 @@ export class WhatsAppSessionManager {
 
     const timer = setTimeout(() => {
       this.timers.delete(baseParams.sessionId);
-      if (this.shuttingDown || this.manualDisconnects.has(baseParams.sessionId)) return;
+      if (this.shuttingDown || this.leasePaused || this.manualDisconnects.has(baseParams.sessionId)) return;
 
       void this.startSession({
         ...baseParams,
@@ -2040,6 +2189,8 @@ export class WhatsAppSessionManager {
         waitForCodeMs: 0,
       }).catch(async (err) => {
         const errMessage = err instanceof Error ? err.message : 'Reconnection failed';
+        this.lastErrorAt = new Date().toISOString();
+        this.lastErrorMessage = errMessage.slice(0, 200);
         logger.error({ err: errMessage, sessionId: baseParams.sessionId }, 'WhatsApp session reconnect failed; retrying');
 
         await this.pool
@@ -2049,7 +2200,7 @@ export class WhatsAppSessionManager {
           )
           .catch(() => {});
 
-        if (!this.manualDisconnects.has(baseParams.sessionId) && this.desiredSessions.has(baseParams.sessionId)) {
+        if (!this.shuttingDown && !this.leasePaused && !this.manualDisconnects.has(baseParams.sessionId) && this.desiredSessions.has(baseParams.sessionId)) {
           const attempt = this.reconnectAttempts.get(baseParams.sessionId) ?? 0;
           this.reconnectAttempts.set(baseParams.sessionId, attempt + 1);
           const baseDelay = TRANSIENT_BACKOFFS_MS[attempt] ?? 60_000;
@@ -2121,9 +2272,15 @@ export class WhatsAppSessionManager {
       }
     }
 
+    if (this.shuttingDown) {
+      throw new Error('Worker is shutting down');
+    }
+    if (this.leasePaused) {
+      throw new Error('Standby worker does not hold active leader lease');
+    }
+
     this.startingSessions.add(params.sessionId);
     try {
-      this.leasePaused = false;
       this.manualDisconnects.delete(params.sessionId);
 
       if (!params.freshAuth && this.isAuthenticatedSocket(params.sessionId)) {
@@ -2505,9 +2662,32 @@ export class WhatsAppSessionManager {
                 accountName: sock.user?.name || null,
               },
             });
-            void ensurePlatformTables(this.pool)
-              .then(() => syncGroupDirectory(this.pool, { userId: params.userId, sessionId: params.sessionId, sock }))
-              .catch(() => {});
+            const lastSyncAt = this.lastOpenContactSyncAt.get(params.sessionId) ?? 0;
+            if (Date.now() - lastSyncAt > 10 * 60_000) {
+              this.lastOpenContactSyncAt.set(params.sessionId, Date.now());
+              void ensurePlatformTables(this.pool)
+                .then(async () => {
+                  const grp = await syncGroupDirectory(this.pool, {
+                    userId: params.userId,
+                    sessionId: params.sessionId,
+                    sock,
+                  }).catch(() => ({ groups: 0, contactsSynced: 0, mappedPairs: 0 }));
+                  if (grp.groups > 0 || grp.contactsSynced > 0 || grp.mappedPairs > 0) {
+                    publishWorkerEvent({
+                      type: 'contact.updated',
+                      userId: params.userId,
+                      sessionId: params.sessionId,
+                      payload: {
+                        source: 'connection.open',
+                        groups: grp.groups,
+                        contactsSynced: grp.contactsSynced,
+                        mappedPairs: grp.mappedPairs,
+                      },
+                    });
+                  }
+                })
+                .catch(() => {});
+            }
             finishWait({});
           }
 
@@ -2861,33 +3041,122 @@ export class WhatsAppSessionManager {
                 }
               }
             }
-            if (Array.isArray(historyEv.contacts) && historyEv.contacts.length > 0) {
-              await syncWhatsAppContacts(this.pool, {
+            const combinedContacts: Array<Partial<Contact>> = [
+              ...(Array.isArray(historyEv.contacts) ? historyEv.contacts : []),
+            ];
+            if (Array.isArray(historyEv.chats)) {
+              for (const ch of historyEv.chats) {
+                const cid = typeof ch?.id === 'string' ? ch.id.trim() : '';
+                if (!cid || cid === 'status@broadcast' || cid.endsWith('@newsletter') || cid.endsWith('@broadcast')) {
+                  continue;
+                }
+                combinedContacts.push({
+                  id: cid,
+                  name: typeof ch?.name === 'string' ? ch.name : undefined,
+                });
+              }
+            }
+            if (combinedContacts.length > 0) {
+              const res = await syncWhatsAppContacts(this.pool, {
                 userId: params.userId,
                 sessionId: params.sessionId,
-                contacts: historyEv.contacts,
+                contacts: combinedContacts,
                 source: 'messaging-history.set',
                 sock,
               });
+              if (res.synced > 0 || res.mappedPairs > 0) {
+                publishWorkerEvent({
+                  type: 'contact.updated',
+                  userId: params.userId,
+                  sessionId: params.sessionId,
+                  payload: { source: 'messaging-history.set', ...res },
+                });
+              }
             }
           })
           .catch(() => {});
       });
 
-      sock.ev.on('messages.upsert', (event) => {
+      sock.ev.on('chats.upsert', (chats) => {
         if (this.sockets.get(params.sessionId) !== sock || this.manualDisconnects.has(params.sessionId)) return;
+        if (!Array.isArray(chats) || chats.length === 0) return;
+        const chatContacts: Array<Partial<Contact>> = [];
+        for (const ch of chats) {
+          const cid = typeof ch?.id === 'string' ? ch.id.trim() : '';
+          if (!cid || cid === 'status@broadcast' || cid.endsWith('@newsletter') || cid.endsWith('@broadcast')) continue;
+          chatContacts.push({
+            id: cid,
+            name: typeof ch?.name === 'string' ? ch.name : undefined,
+          });
+        }
+        if (chatContacts.length > 0) {
+          this.queueAutoContactSync({
+            userId: params.userId,
+            sessionId: params.sessionId,
+            sock,
+            items: chatContacts,
+          });
+        }
+      });
+
+      sock.ev.on('messages.upsert', (event) => {
+        if (this.sockets.get(params.sessionId) !== sock || this.leasePaused || this.manualDisconnects.has(params.sessionId)) return;
         if (event.type !== 'notify') return;
 
         const ownBareJid = normalizeBareJid(sock.user?.id);
         const ownBareLid = normalizeBareJid(sock.user?.lid);
 
         for (const m of event.messages) {
+          this.messagesInboundTotal += 1;
+          this.lastInboundWorkAt = Date.now();
+          this.lastInboundAt = new Date().toISOString();
           this.rememberRecentMessage(params.sessionId, m);
           const messageId = m.key.id;
           const rawRemoteJid = m.key.remoteJid;
           if (!messageId || !rawRemoteJid) continue;
           if (rawRemoteJid.endsWith('@newsletter') || (rawRemoteJid.endsWith('@broadcast') && rawRemoteJid !== 'status@broadcast')) {
             continue;
+          }
+          if (rawRemoteJid !== 'status@broadcast') {
+            const autoItems: Array<Partial<Contact>> = [];
+            const isGrpChat = rawRemoteJid.endsWith('@g.us');
+            if (!isGrpChat) {
+              const rLid = rawRemoteJid.endsWith('@lid')
+                ? rawRemoteJid
+                : m.key.remoteJidAlt?.endsWith('@lid')
+                  ? m.key.remoteJidAlt
+                  : undefined;
+              const rPn = rawRemoteJid.endsWith('@s.whatsapp.net')
+                ? rawRemoteJid
+                : m.key.remoteJidAlt?.endsWith('@s.whatsapp.net')
+                  ? m.key.remoteJidAlt
+                  : undefined;
+              autoItems.push({
+                id: rPn || rawRemoteJid,
+                lid: rLid,
+                phoneNumber: rPn,
+                notify: !m.key.fromMe && m.pushName ? m.pushName : undefined,
+              });
+            } else if (m.key.participant) {
+              const pRaw = m.key.participant;
+              const pAlt = m.key.participantAlt || undefined;
+              const pLid = pRaw.endsWith('@lid') ? pRaw : pAlt?.endsWith('@lid') ? pAlt : undefined;
+              const pPn = pRaw.endsWith('@s.whatsapp.net') ? pRaw : pAlt?.endsWith('@s.whatsapp.net') ? pAlt : undefined;
+              autoItems.push({
+                id: pPn || pRaw,
+                lid: pLid,
+                phoneNumber: pPn,
+                notify: !m.key.fromMe && m.pushName ? m.pushName : undefined,
+              });
+            }
+            if (autoItems.length > 0) {
+              this.queueAutoContactSync({
+                userId: params.userId,
+                sessionId: params.sessionId,
+                sock,
+                items: autoItems,
+              });
+            }
           }
 
           if (rawRemoteJid === 'status@broadcast') {
@@ -3214,6 +3483,14 @@ export class WhatsAppSessionManager {
           lastEvent: `${ev.action} (${ev.participants.length})`,
         });
         const participantJids = ev.participants.map((p) => (typeof p === 'string' ? p : String((p as { id?: string }).id || ''))).filter(Boolean);
+        if (participantJids.length > 0) {
+          this.queueAutoContactSync({
+            userId: params.userId,
+            sessionId: params.sessionId,
+            sock,
+            items: participantJids.map((pid) => ({ id: pid })),
+          });
+        }
         void handleGroupWelcomeGoodbyeEvent(this.pool, {
           sock,
           userId: params.userId,
@@ -4215,6 +4492,18 @@ export class WhatsAppSessionManager {
       new Set([params.remoteJid, chatIdentity.lidJid, chatIdentity.phoneJid, params.rawMessage.key.remoteJid].filter((v): v is string => Boolean(v)))
     );
 
+    const preTypingStarted = Boolean(
+      !isGroup &&
+        behaviorQuick.humanTypingSimulation &&
+        cfgQuick.auto_reply_enabled &&
+        !cfgQuick.emergency_stop &&
+        globalFlags?.aiRepliesEnabled !== false &&
+        globalFlags?.autoReplyEnabled !== false
+    );
+    if (preTypingStarted) {
+      void params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
+    }
+
     const eligibility = await checkAiReplyEligibility(this.pool, {
       userId: params.userId,
       sessionId: params.sessionId,
@@ -4226,6 +4515,9 @@ export class WhatsAppSessionManager {
       alternateJids,
     });
     if (!eligibility.eligible) {
+      if (preTypingStarted) {
+        await params.sock.sendPresenceUpdate('paused', canonicalRemoteJid).catch(() => {});
+      }
       recordWorkerActivity({
         category: 'whatsapp',
         summary: `Reply skipped (${params.sessionId.slice(0, 12)})`,
@@ -4235,11 +4527,11 @@ export class WhatsAppSessionManager {
       return;
     }
 
-    const simulateHuman = !isGroup && eligibility.behaviorCfg.humanTypingSimulation;
+    const simulateHuman = eligibility.behaviorCfg.humanTypingSimulation;
     const liveTyping = !isGroup && eligibility.behaviorCfg.liveTypingStream;
     const showComposing = simulateHuman || liveTyping;
 
-    if (showComposing) {
+    if (showComposing && !preTypingStarted) {
       void params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
     }
 
@@ -4249,11 +4541,13 @@ export class WhatsAppSessionManager {
         if (this.sockets.get(params.sessionId) === params.sock && !this.manualDisconnects.has(params.sessionId)) {
           void params.sock.sendPresenceUpdate('composing', canonicalRemoteJid).catch(() => {});
         }
-      }, 4500);
+      }, 4_000);
       typingHeartbeat.unref();
     }
 
     let reply: string | null = null;
+    this.inFlightAiReplies += 1;
+    this.lastInboundWorkAt = Date.now();
     try {
       reply = await generateClientAiReply(this.pool, {
         userId: params.userId,
@@ -4278,10 +4572,13 @@ export class WhatsAppSessionManager {
         clearInterval(typingHeartbeat);
         typingHeartbeat = null;
       }
-      if (showComposing) {
+      if (showComposing || preTypingStarted) {
         await params.sock.sendPresenceUpdate('paused', canonicalRemoteJid).catch(() => {});
       }
       throw err;
+    } finally {
+      this.inFlightAiReplies = Math.max(0, this.inFlightAiReplies - 1);
+      this.lastInboundWorkAt = Date.now();
     }
 
     const trimmed = reply?.trim();
@@ -4290,7 +4587,7 @@ export class WhatsAppSessionManager {
         clearInterval(typingHeartbeat);
         typingHeartbeat = null;
       }
-      if (showComposing) {
+      if (showComposing || preTypingStarted) {
         await params.sock.sendPresenceUpdate('paused', canonicalRemoteJid).catch(() => {});
       }
       return;
@@ -4778,6 +5075,8 @@ export class WhatsAppSessionManager {
       { text: params.text, ...(mentions?.length ? { mentions } : {}) },
       quotedMsg ? { quoted: quotedMsg } : undefined
     );
+    this.messagesOutboundTotal += 1;
+    this.lastOutboundAt = new Date().toISOString();
     if (sent) this.rememberRecentMessage(params.sessionId, sent);
     await this.touchActivity(params.sessionId);
 
@@ -5334,8 +5633,7 @@ export class WhatsAppSessionManager {
 
     this.manualDisconnects.add(sessionId);
     this.desiredSessions.delete(sessionId);
-    this.reconnectAttempts.delete(sessionId);
-    this.badSessionStrikes.delete(sessionId);
+    this.clearSessionRuntimeState(sessionId);
     const sock = this.sockets.get(sessionId);
     this.stopLocal(sessionId);
 
@@ -5375,6 +5673,7 @@ export class WhatsAppSessionManager {
   }
 
   async restoreActiveSessions() {
+    if (this.shuttingDown || this.leasePaused) return;
     await this.resolveWaVersion().catch(() => {});
     const res = await this.pool.query<{
       user_id: string;
@@ -5399,7 +5698,7 @@ export class WhatsAppSessionManager {
       if (workerIdx > 0) {
         await new Promise((r) => setTimeout(r, workerIdx * 25));
       }
-      while (!this.shuttingDown) {
+      while (!this.shuttingDown && !this.leasePaused) {
         const idx = cursor;
         cursor += 1;
         if (idx >= rows.length) break;
@@ -5429,15 +5728,15 @@ export class WhatsAppSessionManager {
 
   async pauseForLeaseYield() {
     this.leasePaused = true;
-    for (const sessionId of [...this.desiredSessions.keys(), ...this.sockets.keys()]) {
+    for (const sessionId of [...this.desiredSessions.keys(), ...this.sockets.keys(), ...this.timers.keys()]) {
       this.stopLocal(sessionId);
     }
   }
 
-  async resumeAfterLeaseAcquired() {
+  async resumeAfterLeaseAcquired(fencingToken?: number) {
     if (this.shuttingDown) return;
     const wasPaused = this.leasePaused;
-    this.leasePaused = false;
+    this.setLeadershipState(true, fencingToken);
     if (wasPaused) {
       await this.restoreActiveSessions();
     }
@@ -5454,10 +5753,21 @@ export class WhatsAppSessionManager {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
-    for (const sessionId of [...this.desiredSessions.keys(), ...this.sockets.keys()]) {
+    for (const sessionId of [...this.desiredSessions.keys(), ...this.sockets.keys(), ...this.timers.keys()]) {
       this.manualDisconnects.add(sessionId);
       this.stopLocal(sessionId);
     }
+  }
+
+  private clearSessionRuntimeState(sessionId: string) {
+    this.reconnectAttempts.delete(sessionId);
+    this.badSessionStrikes.delete(sessionId);
+    this.recentMessages.delete(sessionId);
+    this.recentBotSentIds.delete(sessionId);
+    this.antiDeleteCache.delete(sessionId);
+    this.lastOwnerSessionActivityAt.delete(sessionId);
+    this.lastOwnerChatActivityAt.delete(sessionId);
+    this.ownerPresenceState.delete(sessionId);
   }
 
   private stopLocal(sessionId: string) {
@@ -5466,6 +5776,13 @@ export class WhatsAppSessionManager {
       clearTimeout(timer);
       this.timers.delete(sessionId);
     }
+    const contactTimer = this.autoContactTimers.get(sessionId);
+    if (contactTimer) {
+      clearTimeout(contactTimer);
+      this.autoContactTimers.delete(sessionId);
+    }
+    this.autoContactQueue.delete(sessionId);
+    this.lastOpenContactSyncAt.delete(sessionId);
     const batchPrefix = `${sessionId}::`;
     for (const [k, batch] of this.pendingTextBatches.entries()) {
       if (k.startsWith(batchPrefix)) {
@@ -5481,7 +5798,29 @@ export class WhatsAppSessionManager {
     if (existing) {
       this.sockets.delete(sessionId);
       try {
+        const ev = existing.ev as unknown as { removeAllListeners?: (event?: string) => void };
+        if (typeof ev?.removeAllListeners === 'function') {
+          ev.removeAllListeners('connection.update');
+          ev.removeAllListeners('creds.update');
+          ev.removeAllListeners('messages.upsert');
+          ev.removeAllListeners('messages.update');
+          ev.removeAllListeners('contacts.upsert');
+          ev.removeAllListeners('contacts.update');
+          ev.removeAllListeners('call');
+          ev.removeAllListeners();
+        }
+      } catch {
+        // ignore listener cleanup errors
+      }
+      try {
         existing.end(undefined);
+      } catch {
+        // ignore
+      }
+      try {
+        const ws = (existing as unknown as { ws?: { close?: () => void; removeAllListeners?: () => void } }).ws;
+        if (typeof ws?.removeAllListeners === 'function') ws.removeAllListeners();
+        if (typeof ws?.close === 'function') ws.close();
       } catch {
         // ignore
       }

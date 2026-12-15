@@ -944,3 +944,134 @@ export async function updateContactPreferences(
   );
   return res.rows[0] ? mapContactRow(res.rows[0]) : null;
 }
+
+export interface PhoneContactImportInput {
+  name?: string | null;
+  phone: string;
+  customNotes?: string | null;
+  statusWatchMode?: StatusWatchMode;
+}
+
+export async function importPhoneContacts(
+  pool: Pool,
+  params: {
+    userId: string;
+    sessionId?: string | null;
+    defaultCountryCode?: string;
+    contacts: PhoneContactImportInput[];
+  }
+): Promise<{
+  ok: true;
+  imported: number;
+  updated: number;
+  skipped: number;
+  totalProcessed: number;
+  contacts: Array<{ displayName: string | null; phoneNumber: string; primaryJid: string }>;
+}> {
+  const defaultCc = (params.defaultCountryCode || '254').replace(/\D/g, '') || '254';
+  const maxBatch = 500;
+  const deduped = new Map<
+    string,
+    { phoneJid: string; phoneNumber: string; displayName: string | null; customNotes: string | null; statusWatchMode?: StatusWatchMode }
+  >();
+  let skipped = 0;
+
+  for (const raw of params.contacts.slice(0, maxBatch)) {
+    const rawPhone = typeof raw?.phone === 'string' ? raw.phone.trim() : '';
+    if (!rawPhone) {
+      skipped += 1;
+      continue;
+    }
+    let digits = rawPhone.replace(/\D/g, '');
+    if (digits.startsWith('00') && digits.length > 10) {
+      digits = digits.slice(2);
+    }
+    if (digits.startsWith('2540') && digits.length === 13 && (digits[4] === '7' || digits[4] === '1')) {
+      digits = `254${digits.slice(4)}`;
+    } else if (digits.startsWith('0') && digits.length >= 9 && digits.length <= 10) {
+      digits = `${defaultCc}${digits.slice(1)}`;
+    }
+    const phoneJid = normalizePhoneJid(`${digits}@s.whatsapp.net`);
+    const phoneNumber = extractPhoneDigits(phoneJid);
+    if (!phoneJid || !phoneNumber) {
+      skipped += 1;
+      continue;
+    }
+
+    const displayName = sanitizeShortText(raw.name ?? '', 80) || null;
+    const customNotes = sanitizeShortText(raw.customNotes ?? '', 300) || null;
+    const watch =
+      raw.statusWatchMode === 'watch' || raw.statusWatchMode === 'exclude' || raw.statusWatchMode === 'default'
+        ? raw.statusWatchMode
+        : undefined;
+
+    const existing = deduped.get(phoneJid);
+    if (!existing) {
+      deduped.set(phoneJid, {
+        phoneJid,
+        phoneNumber,
+        displayName,
+        customNotes,
+        statusWatchMode: watch,
+      });
+    } else {
+      if (!existing.displayName && displayName) existing.displayName = displayName;
+      if (!existing.customNotes && customNotes) existing.customNotes = customNotes;
+      if (!existing.statusWatchMode && watch) existing.statusWatchMode = watch;
+    }
+  }
+
+  let imported = 0;
+  let updated = 0;
+  const saved: Array<{ displayName: string | null; phoneNumber: string; primaryJid: string }> = [];
+
+  for (const item of deduped.values()) {
+    const mappedLid = await queryMappedLidForPn(pool, params.userId, item.phoneJid).catch(() => null);
+    const res = await pool.query<{ inserted: boolean }>(
+      `INSERT INTO whatsapp_contacts (
+         id, user_id, session_id, primary_jid, lid_jid, phone_jid, phone_number,
+         display_name, is_group, resolution_status, status_watch_mode, custom_notes, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, false, 'resolved', COALESCE($9, 'default'), $10, NOW())
+       ON CONFLICT (user_id, primary_jid) DO UPDATE
+       SET session_id = COALESCE(EXCLUDED.session_id, whatsapp_contacts.session_id),
+           lid_jid = COALESCE(whatsapp_contacts.lid_jid, EXCLUDED.lid_jid),
+           phone_jid = EXCLUDED.phone_jid,
+           phone_number = EXCLUDED.phone_number,
+           display_name = COALESCE(EXCLUDED.display_name, whatsapp_contacts.display_name),
+           custom_notes = COALESCE(EXCLUDED.custom_notes, whatsapp_contacts.custom_notes),
+           status_watch_mode = CASE WHEN $9 IS NOT NULL THEN $9 ELSE whatsapp_contacts.status_watch_mode END,
+           resolution_status = 'resolved',
+           updated_at = NOW()
+       RETURNING (xmax = 0) AS inserted`,
+      [
+        crypto.randomUUID(),
+        params.userId,
+        params.sessionId ?? null,
+        item.phoneJid,
+        mappedLid,
+        item.phoneJid,
+        item.phoneNumber,
+        item.displayName,
+        item.statusWatchMode ?? null,
+        item.customNotes,
+      ]
+    );
+    if (res.rows[0]?.inserted) imported += 1;
+    else updated += 1;
+    saved.push({
+      displayName: item.displayName,
+      phoneNumber: item.phoneNumber,
+      primaryJid: item.phoneJid,
+    });
+  }
+
+  return {
+    ok: true,
+    imported,
+    updated,
+    skipped,
+    totalProcessed: deduped.size,
+    contacts: saved.slice(0, 100),
+  };
+}
