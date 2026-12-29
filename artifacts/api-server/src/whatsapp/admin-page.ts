@@ -1986,7 +1986,7 @@ ${sharedStyles}
                 <input id="admin-pin" class="pin-input" name="pin" type="password" inputmode="text" minlength="4" maxlength="256" autocomplete="current-password" placeholder="Enter Admin PIN" required autofocus>
                 <button id="toggle-pin" type="button" aria-pressed="false">Show</button>
               </div>
-              <p class="field-doc">Verified server-side against <code>WORKER_ADMIN_PIN</code> with rate limiting.</p>
+              <p class="field-doc">Verified server-side against <code>ADMIN_PIN</code> with rate limiting.</p>
             </div>
           </div>
           <div class="actions">
@@ -2002,7 +2002,7 @@ ${sharedStyles}
                 <input id="setup-pin" class="pin-input" name="setupPin" type="password" inputmode="text" minlength="8" maxlength="256" autocomplete="new-password" placeholder="Choose Admin PIN (8+ chars)" required>
                 <button id="toggle-setup-pin" type="button" aria-pressed="false">Show</button>
               </div>
-              <p class="field-doc">No <code>WORKER_ADMIN_PIN</code> secret is set yet. Create an initial PIN here or configure it in environment secrets.</p>
+              <p class="field-doc">No <code>ADMIN_PIN</code> secret is set yet. Create an initial PIN here or configure it in environment variables.</p>
             </div>
           </div>
           <div class="actions">
@@ -2168,7 +2168,7 @@ ${sharedPwaScript}
         $("login-form").classList.toggle("hidden", needsSetup);
         $("setup-form").classList.toggle("hidden", !needsSetup);
         if (needsSetup) {
-          notice("login-notice", "WORKER_ADMIN_PIN is not configured yet. Create a first-run admin PIN above.", false);
+          notice("login-notice", "ADMIN_PIN is not configured yet. Create a first-run admin PIN above.", false);
         }
       } catch {}
     }

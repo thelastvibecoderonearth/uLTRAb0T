@@ -1682,7 +1682,7 @@ export async function handleAdminApiRequest(
     if (!body) return true;
     const result = verifyAdminPin(body.pin, req);
     if (result === 'unconfigured') {
-      sendJson(res, 503, { error: 'Set WORKER_ADMIN_PIN in Environment Secrets or create an initial PIN first.' });
+      sendJson(res, 503, { error: 'Set ADMIN_PIN in your environment variables or create an initial PIN first.' });
       return true;
     }
     if (result === 'locked') {

@@ -191,11 +191,15 @@ export async function ensureAdminSessionTable(pool: Pool): Promise<void> {
   sessionTableEnsured = true;
 }
 
+function getConfiguredAdminPin(): string {
+  return cleanEnv('ADMIN_PIN') || cleanEnv('WORKER_ADMIN_PIN');
+}
+
 export async function loadPersistedAdminSessions(pool: Pool): Promise<number> {
   try {
     await ensureAdminSessionTable(pool);
-    // Load persisted first-run setup PIN if no WORKER_ADMIN_PIN env is set
-    if (!claimedPinRecord && cleanEnv('WORKER_ADMIN_PIN').length < 4) {
+    // Load persisted first-run setup PIN if no ADMIN_PIN / WORKER_ADMIN_PIN env is set
+    if (!claimedPinRecord && getConfiguredAdminPin().length < 4) {
       const pinRes = await pool
         .query<{ value: unknown }>(`SELECT value FROM system_settings WHERE key = 'worker_claimed_admin_pin' LIMIT 1`)
         .catch(() => ({ rows: [] as Array<{ value: unknown }> }));
@@ -250,11 +254,11 @@ export async function loadPersistedAdminSessions(pool: Pool): Promise<number> {
 }
 
 export function adminPinConfigured(): boolean {
-  return cleanEnv('WORKER_ADMIN_PIN').length >= 4 || claimedPinRecord !== null;
+  return getConfiguredAdminPin().length >= 4 || claimedPinRecord !== null;
 }
 
 export function needsInitialPinSetup(): boolean {
-  return cleanEnv('WORKER_ADMIN_PIN').length < 4 && claimedPinRecord === null;
+  return getConfiguredAdminPin().length < 4 && claimedPinRecord === null;
 }
 
 export function claimInitialAdminPin(pin: unknown): 'ok' | 'already_configured' | 'invalid_format' {
@@ -287,7 +291,7 @@ export async function claimInitialAdminPinAsync(
 }
 
 export function verifyAdminPin(pin: unknown, req: IncomingMessage): 'ok' | 'invalid' | 'locked' | 'unconfigured' {
-  const expectedPin = cleanEnv('WORKER_ADMIN_PIN');
+  const expectedPin = getConfiguredAdminPin();
   if (expectedPin.length < 4 && !claimedPinRecord) return 'unconfigured';
 
   const key = clientKey(req);
