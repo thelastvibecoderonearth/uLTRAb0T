@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "license": "MIT",
   "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "workspaces": [
     "artifacts/*",
     "lib/*",
@@ -12,6 +15,7 @@
     "dev": "npm run --workspace=@workspace/web build && node ./artifacts/api-server/build.mjs && node --enable-source-maps ./artifacts/api-server/dist/index.mjs",
     "start": "node --enable-source-maps ./artifacts/api-server/dist/index.mjs",
     "build": "npm run typecheck && npm run --workspaces --if-present build",
+    "build:railway": "npm run --workspace=@workspace/web build && npm run --workspace=@workspace/api-server build",
     "typecheck:libs": "tsc --build --force",
     "typecheck": "npm run typecheck:libs && npm run --workspace=@workspace/web --if-present typecheck && npm run --workspace=@workspace/api-server --if-present typecheck && npm run --workspace=@workspace/mockup-sandbox --if-present typecheck && npm run --workspace=@workspace/scripts --if-present typecheck"
   },
