@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { logger } from '../lib/logger.js';
 import {
@@ -60,10 +63,163 @@ import {
   startIdleMemoryPdfLoop,
   stopIdleMemoryPdfLoop,
 } from './memory-pdf-service.js';
+import { handleWebApiRequest } from './web-api.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const SPA_SECURITY_HEADERS = {
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob: https:; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'",
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function resolveWebDistDir(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'artifacts/web/dist'),
+    path.resolve(__dirname, '../../web/dist'),
+    path.resolve(__dirname, '../../../web/dist'),
+    path.resolve(process.cwd(), '../web/dist'),
+  ];
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(path.join(dir, 'index.html'))) {
+        return dir;
+      }
+    } catch {
+      // Ignore unreadable candidate path
+    }
+  }
+  return null;
+}
+
+const resolvedWebDistDir = resolveWebDistDir();
+
+function tryServeSpaStaticFile(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string
+): boolean {
+  const distDir = resolvedWebDistDir ?? resolveWebDistDir();
+  if (!distDir) return false;
+
+  let decodedPathname: string;
+  try {
+    decodedPathname = decodeURIComponent(pathname);
+  } catch {
+    return false;
+  }
+  if (!decodedPathname.startsWith('/') || decodedPathname.includes('\0') || decodedPathname.includes('..')) {
+    return false;
+  }
+
+  const normalizedRel = path.posix.normalize(decodedPathname).replace(/^\/+/, '');
+  if (!normalizedRel) return false;
+
+  const distRoot = path.resolve(distDir);
+  const candidate = path.resolve(distRoot, normalizedRel);
+  if (candidate !== distRoot && !candidate.startsWith(distRoot + path.sep)) {
+    return false;
+  }
+
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    const ext = path.extname(candidate).toLowerCase();
+    const contentType = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
+    const isImmutableAsset = normalizedRel.startsWith('assets/');
+    res.writeHead(200, {
+      ...SPA_SECURITY_HEADERS,
+      'Content-Type': contentType,
+      'Content-Length': String(stat.size),
+      'Cache-Control': isImmutableAsset ? 'public, max-age=31536000, immutable' : 'public, max-age=3600',
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return true;
+    }
+    const stream = fs.createReadStream(candidate);
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryServeSpaIndex(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  const distDir = resolvedWebDistDir ?? resolveWebDistDir();
+  if (!distDir) return false;
+  const indexPath = path.join(distDir, 'index.html');
+  try {
+    const html = fs.readFileSync(indexPath);
+    res.writeHead(200, {
+      ...SPA_SECURITY_HEADERS,
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': String(html.length),
+      'Cache-Control': 'no-cache',
+    });
+    res.end(req.method === 'HEAD' ? undefined : html);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const { Pool } = pg;
 const dbUrl = getWorkerDatabaseUrl();
 let neonConnected = false;
+let neonQuotaExceeded = false;
+let neonQuotaLastCheckedAt = 0;
+let neonQuotaWarnLogged = false;
+let neonLastErrorCode: string | null = null;
+const NEON_QUOTA_RETRY_MS = 10 * 60_000;
+const NEON_QUOTA_HEALTH_COOLDOWN_MS = 60_000;
+
+function isNeonQuotaError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code : '';
+  const msg = typeof e.message === 'string' ? e.message : '';
+  return code === '53000' || /exceeded the quota|compute time quota|data transfer quota/i.test(msg);
+}
+
+function recordNeonConnectionError(err: unknown): boolean {
+  const code = err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+    ? (err as { code: string }).code
+    : null;
+  neonLastErrorCode = code;
+  if (isNeonQuotaError(err)) {
+    neonQuotaExceeded = true;
+    neonQuotaLastCheckedAt = Date.now();
+    neonConnected = false;
+    return true;
+  }
+  neonQuotaExceeded = false;
+  return false;
+}
 
 const unconfiguredPool = {
   query: async () => ({ rows: [], rowCount: 0 }),
@@ -89,6 +245,16 @@ if (dbUrl) {
       ...(isLocalDatabase ? {} : { ssl: { rejectUnauthorized: false } }),
     });
     realPool.on('error', (err) => {
+      if (recordNeonConnectionError(err)) {
+        if (!neonQuotaWarnLogged) {
+          neonQuotaWarnLogged = true;
+          logger.warn(
+            { code: '53000' },
+            'Neon PostgreSQL quota exceeded; pausing aggressive DB retries until quota resets or DATABASE_URL is updated'
+          );
+        }
+        return;
+      }
       logger.error({ err }, 'Unexpected Neon PostgreSQL pool error');
     });
     pool = realPool;
@@ -289,7 +455,21 @@ async function buildDetailedHealthPayload(dbOk: boolean) {
     role: workerLeaseHeld ? 'leader' : 'standby',
     leaderLeaseActive: workerLeaseHeld,
     alwaysOnline: true,
-    database: pool === unconfiguredPool ? 'unconfigured' : dbOk ? 'connected' : 'offline',
+    database:
+      pool === unconfiguredPool
+        ? 'unconfigured'
+        : dbOk
+          ? 'connected'
+          : neonQuotaExceeded
+            ? 'quota_exceeded'
+            : 'offline',
+    ...(neonQuotaExceeded
+      ? {
+          databaseError: 'Neon account or project exceeded its quota (code 53000). Upgrade your Neon plan, wait for reset, or point DATABASE_URL to an active PostgreSQL database.',
+        }
+      : neonLastErrorCode && !dbOk
+        ? { databaseError: `Database unreachable (${neonLastErrorCode})` }
+        : {}),
     uptimeSec: Math.floor(process.uptime()),
     activeSessions: telemetry.initializedSockets,
     connectedSessions: telemetry.connectedSockets,
@@ -432,10 +612,10 @@ async function syncWorkerRegistrationAndHeartbeat(): Promise<void> {
 
   if (!standbyLeaseTimer) {
     standbyLeaseTimer = setInterval(() => {
-      if (!workerLeaseHeld && !shuttingDown && neonConnected) {
+      if (!workerLeaseHeld && !shuttingDown && neonConnected && !neonQuotaExceeded) {
         void writeHeartbeat(publicUrl);
       }
-    }, 3_000);
+    }, 10_000);
     standbyLeaseTimer.unref();
   }
 
@@ -581,12 +761,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/login') {
+  // Legacy PIN-protected worker ops console preserved at /worker-login & /worker-admin
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/worker-login') {
     const activePool = neonConnected ? pool : undefined;
     if (req.method === 'GET' && (await hasAdminSessionAsync(req, activePool))) {
       res.writeHead(302, {
         ...securityHeaders,
-        Location: '/',
+        Location: '/worker-admin',
       });
       res.end();
       return;
@@ -599,12 +780,12 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/') {
+  if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/worker-admin') {
     const activePool = neonConnected ? pool : undefined;
     if (req.method === 'GET' && !(await hasAdminSessionAsync(req, activePool))) {
       res.writeHead(302, {
         ...securityHeaders,
-        Location: '/login',
+        Location: '/worker-login',
       });
       res.end();
       return;
@@ -615,6 +796,23 @@ const server = http.createServer(async (req, res) => {
     });
     res.end(req.method === 'HEAD' ? undefined : adminPage);
     return;
+  }
+
+  // Unified in-process Web API (/api/*) for the merged React SPA
+  if (pathname === '/api' || pathname.startsWith('/api/')) {
+    const handled = await handleWebApiRequest(req, res, parsedReqUrl, {
+      pool,
+      manager,
+      isDbConnected: () => neonConnected,
+      isDbQuotaExceeded: () => neonQuotaExceeded,
+      getLeaseInfo: () => ({
+        held: workerLeaseHeld,
+        fencingToken: workerFencingToken,
+        expiresAtIso: workerLeaseExpiresAtIso,
+      }),
+      getHealthPayload: buildDetailedHealthPayload,
+    });
+    if (handled) return;
   }
 
   if ((req.method === 'GET' || req.method === 'HEAD') && (pathname === '/healthz' || pathname === '/readyz')) {
@@ -649,10 +847,18 @@ const server = http.createServer(async (req, res) => {
     const isUnconfigured = pool === unconfiguredPool;
     let dbOk = !isUnconfigured;
     if (!isUnconfigured) {
-      try {
-        await pool.query('SELECT 1');
-      } catch {
+      if (neonQuotaExceeded && Date.now() - neonQuotaLastCheckedAt < NEON_QUOTA_HEALTH_COOLDOWN_MS) {
         dbOk = false;
+      } else {
+        try {
+          await pool.query('SELECT 1');
+          neonQuotaExceeded = false;
+          neonQuotaWarnLogged = false;
+          neonLastErrorCode = null;
+        } catch (err) {
+          recordNeonConnectionError(err);
+          dbOk = false;
+        }
       }
     }
 
@@ -991,6 +1197,27 @@ const server = http.createServer(async (req, res) => {
     isMemoryPdf;
 
   if (req.method !== 'POST' || !isKnownInternal) {
+    if (
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      !pathname.startsWith('/internal/') &&
+      !pathname.startsWith('/admin/api/') &&
+      !pathname.startsWith('/api/')
+    ) {
+      if (tryServeSpaStaticFile(req, res, pathname)) {
+        return;
+      }
+      if (!path.extname(pathname) && tryServeSpaIndex(req, res)) {
+        return;
+      }
+      if (pathname === '/') {
+        res.writeHead(200, {
+          ...securityHeaders,
+          'Content-Type': 'text/html; charset=utf-8',
+        });
+        res.end(req.method === 'HEAD' ? undefined : loginPage);
+        return;
+      }
+    }
     sendJson(res, 404, { error: 'Not found' });
     return;
   }
@@ -2133,6 +2360,9 @@ async function verifyNeonAndRestore(): Promise<void> {
       await pool.query('SELECT key_id FROM whatsapp_auth_keys LIMIT 0');
       await pool.query('SELECT id FROM ai_providers LIMIT 0');
       neonConnected = true;
+      neonQuotaExceeded = false;
+      neonQuotaWarnLogged = false;
+      neonLastErrorCode = null;
       neonRestoreAttempts = 0;
       if (neonRestoreTimer) {
         clearTimeout(neonRestoreTimer);
@@ -2185,11 +2415,24 @@ async function verifyNeonAndRestore(): Promise<void> {
       }
     } catch (err) {
       neonRestoreAttempts += 1;
-      const retryDelayMs = Math.min(60_000, 5000 * 2 ** Math.min(neonRestoreAttempts - 1, 3));
-      logger.error(
-        { err, retryDelayMs },
-        'Shared Neon database is currently unreachable; retrying restore automatically'
-      );
+      const quotaHit = recordNeonConnectionError(err);
+      const retryDelayMs = quotaHit
+        ? NEON_QUOTA_RETRY_MS
+        : Math.min(60_000, 5000 * 2 ** Math.min(neonRestoreAttempts - 1, 3));
+      if (quotaHit) {
+        if (!neonQuotaWarnLogged) {
+          neonQuotaWarnLogged = true;
+          logger.warn(
+            { code: '53000', retryDelayMs },
+            'Shared Neon database quota exceeded; pausing retries for 10m to stop log spam. Upgrade your Neon plan or update DATABASE_URL.'
+          );
+        }
+      } else {
+        logger.error(
+          { err, retryDelayMs },
+          'Shared Neon database is currently unreachable; retrying restore automatically'
+        );
+      }
       if (!neonRestoreTimer) {
         neonRestoreTimer = setTimeout(() => {
           neonRestoreTimer = null;

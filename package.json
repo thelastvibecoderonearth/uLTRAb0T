@@ -9,14 +9,24 @@
     "scripts"
   ],
   "scripts": {
-    "dev": "node ./artifacts/api-server/build.mjs && node --enable-source-maps ./artifacts/api-server/dist/index.mjs",
+    "dev": "npm run --workspace=@workspace/web build && node ./artifacts/api-server/build.mjs && node --enable-source-maps ./artifacts/api-server/dist/index.mjs",
     "start": "node --enable-source-maps ./artifacts/api-server/dist/index.mjs",
     "build": "npm run typecheck && npm run --workspaces --if-present build",
     "typecheck:libs": "tsc --build --force",
-    "typecheck": "npm run typecheck:libs && npm run --workspace=@workspace/api-server --if-present typecheck && npm run --workspace=@workspace/mockup-sandbox --if-present typecheck && npm run --workspace=@workspace/scripts --if-present typecheck"
+    "typecheck": "npm run typecheck:libs && npm run --workspace=@workspace/web --if-present typecheck && npm run --workspace=@workspace/api-server --if-present typecheck && npm run --workspace=@workspace/mockup-sandbox --if-present typecheck && npm run --workspace=@workspace/scripts --if-present typecheck"
   },
   "dependencies": {
-    "@replit/connectors-sdk": "^0.7.0"
+    "@replit/connectors-sdk": "^0.7.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "lucide-react": "^1.96.0",
+    "motion": "^15.0.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.6"
   },
   "devDependencies": {
     "prettier": "^3.9.10",

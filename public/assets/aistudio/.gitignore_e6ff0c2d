@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+dist-server/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+!worker/.env.example
+.data/
+.vercel/
+worker/node_modules/
+worker/dist/

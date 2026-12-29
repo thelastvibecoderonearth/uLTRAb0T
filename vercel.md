@@ -690,8 +690,8 @@ Both Vercel and Railway share these key tables (created/updated idempotently by 
 - `bot_user_settings` — per-user bot mode, menu style, prefix, AI model overrides, anti-delete, view-once, group protection toggles.
 - `bot_scheduled_messages`, `bot_failed_messages`, `worker_jobs` — schedules, dead-letter retries, and leader-gated job queue.
 - `system_settings` — `worker_config` (Railway URL), `worker_leader_lease` (`ownerId`, `fencingToken`, PostgreSQL `NOW()` expiry), global `feature_flags`, `ai_control_config`.
-- `worker_integration_history` — sanitized discovery, diagnostics, and patch audit log (never stores secrets).
-- `worker_ai_reports` — engineering findings, severity, staged diffs, test verification results.
+- `worker_integration_history` — sanitized discovery, diagnostics, and patch audit log (never stores secrets). Unified columns: `id`, `event_type`, `status`, `overall_status`, `target_url`, `worker_url`, `worker_version`, `summary`, `details`, `health_snapshot`, `route_summary`, `created_at`.
+- `worker_ai_reports` — engineering findings, severity, staged diffs, and test verification results. Unified columns: `id`, `severity`, `title`, `summary`, `findings`, `target_url`, `worker_version`, `engine_used`, `issue_key`, `status`, `source`, `root_cause`, `affected_files`, `recommended_fix`, `patch_diff`, `patch_target_file`, `patch_search`, `patch_replace`, `test_results`, `remaining_issues`, `model_used`, `approved_by`, `applied_at`, `created_at`, `updated_at`.
 
 ---
 

@@ -309,16 +309,20 @@ export async function recordWorkerIntegrationHistory(
   }
 ): Promise<void> {
   const safeSummary = entry.summary.slice(0, 240);
+  const safeUrl = entry.workerUrl ? entry.workerUrl.slice(0, 300) : null;
+  const safeStatus = (entry.overallStatus || 'unknown').slice(0, 40);
   await pool
     .query(
       `INSERT INTO worker_integration_history (
-         event_type, worker_url, overall_status, summary, health_snapshot, route_summary, details, worker_version
+         event_type, worker_url, target_url, overall_status, status, summary, health_snapshot, route_summary, details, worker_version
        )
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8)`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9::jsonb, $10)`,
       [
         entry.eventType.slice(0, 60),
-        entry.workerUrl ? entry.workerUrl.slice(0, 300) : null,
-        (entry.overallStatus || 'unknown').slice(0, 40),
+        safeUrl,
+        safeUrl,
+        safeStatus,
+        safeStatus,
         safeSummary,
         JSON.stringify(entry.healthSnapshot ?? {}),
         JSON.stringify(entry.routeSummary ?? {}),
@@ -360,7 +364,16 @@ export async function listWorkerIntegrationHistory(
       worker_version: string | null;
       created_at: Date;
     }>(
-      `SELECT id, event_type, worker_url, overall_status, summary, health_snapshot, route_summary, details, worker_version, created_at
+      `SELECT id,
+              event_type,
+              COALESCE(worker_url, target_url) AS worker_url,
+              COALESCE(overall_status, status, 'unknown') AS overall_status,
+              summary,
+              health_snapshot,
+              route_summary,
+              details,
+              worker_version,
+              created_at
        FROM worker_integration_history
        ORDER BY created_at DESC
        LIMIT $1`,

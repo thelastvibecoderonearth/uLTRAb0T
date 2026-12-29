@@ -10,6 +10,7 @@ import {
   type WorkerDiscoverySnapshot,
 } from './worker-intelligence.js';
 import { getWorkerLeaseOwner } from './worker-lease.js';
+import { WORKER_VERSION } from './worker-meta.js';
 
 export type WorkerIssueSeverity = 'critical' | 'high' | 'medium' | 'low';
 
@@ -44,6 +45,11 @@ export type WorkerAiReportRecord = {
   testResults: Record<string, unknown>;
   remainingIssues: string[];
   modelUsed: string | null;
+  engineUsed: string | null;
+  summary: string;
+  findings: Array<Record<string, unknown>>;
+  targetUrl: string | null;
+  workerVersion: string | null;
   approvedBy: string | null;
   appliedAt: string | null;
   createdAt: string;
@@ -122,6 +128,11 @@ export async function listWorkerAiReports(pool: Pool, limit = 30): Promise<Worke
       test_results: unknown;
       remaining_issues: unknown;
       model_used: string | null;
+      engine_used: string | null;
+      summary: string | null;
+      findings: unknown;
+      target_url: string | null;
+      worker_version: string | null;
       approved_by: string | null;
       applied_at: Date | null;
       created_at: Date;
@@ -137,22 +148,27 @@ export async function listWorkerAiReports(pool: Pool, limit = 30): Promise<Worke
 
   return res.rows.map((r) => ({
     id: r.id,
-    issueKey: r.issue_key,
+    issueKey: r.issue_key || 'general',
     title: r.title,
-    severity: r.severity,
-    status: r.status,
-    source: r.source,
-    rootCause: r.root_cause,
+    severity: r.severity || 'medium',
+    status: r.status || 'open',
+    source: r.source || r.engine_used || 'deterministic',
+    rootCause: r.root_cause || r.summary || '',
     affectedFiles: parseJson<string[]>(r.affected_files, []),
-    recommendedFix: r.recommended_fix,
-    patchDiff: r.patch_diff,
-    patchTargetFile: r.patch_target_file,
-    patchSearch: r.patch_search,
-    patchReplace: r.patch_replace,
+    recommendedFix: r.recommended_fix || '',
+    patchDiff: r.patch_diff ?? null,
+    patchTargetFile: r.patch_target_file ?? null,
+    patchSearch: r.patch_search ?? null,
+    patchReplace: r.patch_replace ?? null,
     testResults: parseJson<Record<string, unknown>>(r.test_results, {}),
     remainingIssues: parseJson<string[]>(r.remaining_issues, []),
-    modelUsed: r.model_used,
-    approvedBy: r.approved_by,
+    modelUsed: r.model_used ?? r.engine_used ?? null,
+    engineUsed: r.engine_used ?? r.model_used ?? r.source ?? null,
+    summary: r.summary || r.root_cause || r.recommended_fix || r.title || '',
+    findings: parseJson<Array<Record<string, unknown>>>(r.findings, []),
+    targetUrl: r.target_url ?? null,
+    workerVersion: r.worker_version ?? null,
+    approvedBy: r.approved_by ?? null,
     appliedAt: r.applied_at ? new Date(r.applied_at).toISOString() : null,
     createdAt: new Date(r.created_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString(),
@@ -164,18 +180,37 @@ async function saveFindingReport(
   finding: WorkerEngineeringFinding,
   extras?: {
     modelUsed?: string | null;
+    targetUrl?: string | null;
+    workerVersion?: string | null;
     testResults?: Record<string, unknown>;
     remainingIssues?: string[];
   }
 ): Promise<WorkerAiReportRecord | null> {
   const status = finding.patchTargetFile && finding.patchSearch && finding.patchReplace !== undefined ? 'patch_ready' : 'open';
+  const summary = (finding.rootCause || finding.recommendedFix || finding.title).slice(0, 500);
+  const findingsPayload = [
+    {
+      issueKey: finding.issueKey.slice(0, 80),
+      severity: finding.severity,
+      title: finding.title.slice(0, 180),
+      rootCause: finding.rootCause,
+      recommendedFix: finding.recommendedFix,
+      affectedFiles: finding.affectedFiles,
+      status,
+    },
+  ];
+  const engineUsed = extras?.modelUsed ?? finding.source;
+  const targetUrl = extras?.targetUrl ? extras.targetUrl.slice(0, 300) : null;
+  const workerVersion = (extras?.workerVersion || WORKER_VERSION).slice(0, 40);
+
   const res = await pool
     .query<{ id: string }>(
       `INSERT INTO worker_ai_reports (
-         issue_key, title, severity, status, source, root_cause, affected_files, recommended_fix,
+         issue_key, title, severity, status, source, summary, findings, target_url, worker_version, engine_used,
+         root_cause, affected_files, recommended_fix,
          patch_diff, patch_target_file, patch_search, patch_replace, test_results, remaining_issues, model_used
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13::jsonb, $14::jsonb, $15)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12::jsonb, $13, $14, $15, $16, $17, $18::jsonb, $19::jsonb, $20)
        RETURNING id`,
       [
         finding.issueKey.slice(0, 80),
@@ -183,6 +218,11 @@ async function saveFindingReport(
         finding.severity,
         status,
         finding.source,
+        summary,
+        JSON.stringify(findingsPayload),
+        targetUrl,
+        workerVersion,
+        engineUsed,
         finding.rootCause,
         JSON.stringify(finding.affectedFiles),
         finding.recommendedFix,
@@ -480,6 +520,8 @@ export async function runAiWorkerEngineeringAnalysis(
   for (const f of combinedFindings.slice(0, 5)) {
     const saved = await saveFindingReport(pool, f, {
       modelUsed: f.source === 'ai_openrouter' ? modelUsed : 'deterministic-engine',
+      targetUrl: audit.discovery.targetUrl,
+      workerVersion: audit.discovery.workerVersion,
       testResults: {
         safeTestsPassed: safeTests.passedCount,
         safeTestsFailed: safeTests.failedCount,

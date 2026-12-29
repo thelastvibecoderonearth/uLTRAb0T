@@ -1,0 +1,6 @@
+{
+  "name": "Ultimate Bot",
+  "description": "Multi-tenant AI WhatsApp automation SaaS with phone pairing, QR fallback, OpenRouter AI, and Lipwa M-Pesa billing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

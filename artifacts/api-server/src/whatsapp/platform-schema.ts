@@ -552,13 +552,16 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
       `);
 
       // Worker Intelligence Center: integration history & diagnostics audit log (never stores secrets)
+      // Includes both worker-native columns (worker_url, overall_status) and Vercel Drizzle columns (target_url, status).
       await pool.query(`
         CREATE TABLE IF NOT EXISTS worker_integration_history (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           event_type TEXT NOT NULL,
           worker_url TEXT,
+          target_url TEXT,
           overall_status TEXT NOT NULL DEFAULT 'unknown',
-          summary TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'unknown',
+          summary TEXT NOT NULL DEFAULT '',
           health_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
           route_summary JSONB NOT NULL DEFAULT '{}'::jsonb,
           details JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -566,23 +569,48 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
       `);
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS worker_url TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS target_url TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS overall_status TEXT NOT NULL DEFAULT 'unknown'`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unknown'`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS health_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS route_summary JSONB NOT NULL DEFAULT '{}'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS details JSONB NOT NULL DEFAULT '{}'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_integration_history ADD COLUMN IF NOT EXISTS worker_version TEXT`).catch(() => {});
+      await pool.query(`
+        UPDATE worker_integration_history
+        SET target_url = COALESCE(target_url, worker_url),
+            worker_url = COALESCE(worker_url, target_url),
+            status = CASE WHEN (status IS NULL OR status = 'unknown') AND overall_status IS NOT NULL THEN overall_status ELSE COALESCE(status, 'unknown') END,
+            overall_status = CASE WHEN (overall_status IS NULL OR overall_status = 'unknown') AND status IS NOT NULL THEN status ELSE COALESCE(overall_status, 'unknown') END
+        WHERE (target_url IS NULL AND worker_url IS NOT NULL)
+           OR (worker_url IS NULL AND target_url IS NOT NULL)
+           OR ((status IS NULL OR status = 'unknown') AND overall_status IS NOT NULL AND overall_status <> 'unknown')
+           OR ((overall_status IS NULL OR overall_status = 'unknown') AND status IS NOT NULL AND status <> 'unknown')
+      `).catch(() => {});
       await pool.query(`
         CREATE INDEX IF NOT EXISTS idx_worker_intel_history_created
         ON worker_integration_history (created_at DESC)
       `);
 
       // Worker AI Engineering reports & reviewable patch proposals
+      // Includes both worker-native columns and Vercel Drizzle columns (summary, findings, target_url, worker_version, engine_used).
       await pool.query(`
         CREATE TABLE IF NOT EXISTS worker_ai_reports (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-          issue_key TEXT NOT NULL,
+          issue_key TEXT NOT NULL DEFAULT 'general',
           title TEXT NOT NULL,
           severity TEXT NOT NULL DEFAULT 'medium',
           status TEXT NOT NULL DEFAULT 'open',
           source TEXT NOT NULL DEFAULT 'deterministic',
-          root_cause TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          findings JSONB NOT NULL DEFAULT '[]'::jsonb,
+          target_url TEXT,
+          worker_version TEXT,
+          engine_used TEXT,
+          root_cause TEXT NOT NULL DEFAULT '',
           affected_files JSONB NOT NULL DEFAULT '[]'::jsonb,
-          recommended_fix TEXT NOT NULL,
+          recommended_fix TEXT NOT NULL DEFAULT '',
           patch_diff TEXT,
           patch_target_file TEXT,
           patch_search TEXT,
@@ -596,6 +624,45 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
       `);
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS issue_key TEXT NOT NULL DEFAULT 'general'`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ALTER COLUMN issue_key SET DEFAULT 'general'`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT ''`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS findings JSONB NOT NULL DEFAULT '[]'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS target_url TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS worker_version TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS engine_used TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS root_cause TEXT NOT NULL DEFAULT ''`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ALTER COLUMN root_cause SET DEFAULT ''`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS recommended_fix TEXT NOT NULL DEFAULT ''`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ALTER COLUMN recommended_fix SET DEFAULT ''`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'open'`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'deterministic'`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS affected_files JSONB NOT NULL DEFAULT '[]'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS test_results JSONB NOT NULL DEFAULT '{}'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS remaining_issues JSONB NOT NULL DEFAULT '[]'::jsonb`).catch(() => {});
+      await pool.query(`ALTER TABLE worker_ai_reports ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`).catch(() => {});
+      await pool.query(`
+        UPDATE worker_ai_reports
+        SET summary = CASE WHEN (summary IS NULL OR summary = '') THEN COALESCE(NULLIF(root_cause, ''), NULLIF(recommended_fix, ''), title, '') ELSE summary END,
+            findings = CASE WHEN findings IS NULL OR findings = '[]'::jsonb THEN
+              jsonb_build_array(jsonb_build_object(
+                'issueKey', COALESCE(issue_key, 'general'),
+                'severity', COALESCE(severity, 'medium'),
+                'title', COALESCE(title, ''),
+                'rootCause', COALESCE(root_cause, ''),
+                'recommendedFix', COALESCE(recommended_fix, ''),
+                'affectedFiles', COALESCE(affected_files, '[]'::jsonb),
+                'status', COALESCE(status, 'open')
+              ))
+            ELSE findings END,
+            engine_used = COALESCE(engine_used, model_used, source, 'deterministic'),
+            worker_version = COALESCE(worker_version, '3.0.0')
+        WHERE (summary IS NULL OR summary = '')
+           OR findings IS NULL
+           OR findings = '[]'::jsonb
+           OR engine_used IS NULL
+           OR worker_version IS NULL
+      `).catch(() => {});
       await pool.query(`
         CREATE INDEX IF NOT EXISTS idx_worker_ai_reports_status_created
         ON worker_ai_reports (status, created_at DESC)
@@ -628,6 +695,86 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
         CREATE INDEX IF NOT EXISTS idx_bot_memory_pdfs_user_updated
         ON bot_memory_pdfs (user_id, last_consolidated_at DESC)
       `);
+
+      // Merged web SPA compatibility columns & tables (additive only, preserves all existing Neon rows)
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_personalities ADD COLUMN IF NOT EXISTS personality_studio JSONB`).catch(() => {});
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS bot_personality_versions (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id TEXT NOT NULL,
+          label TEXT NOT NULL,
+          snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_bot_personality_versions_user_created
+        ON bot_personality_versions (user_id, created_at DESC)
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS bot_training_events (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id TEXT NOT NULL,
+          mode TEXT NOT NULL DEFAULT 'training',
+          role TEXT NOT NULL,
+          content TEXT NOT NULL,
+          proposed_patch JSONB,
+          status TEXT NOT NULL DEFAULT 'logged',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_bot_training_events_user_mode
+        ON bot_training_events (user_id, mode, created_at ASC)
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS password_recovery_tokens (
+          token TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          method TEXT NOT NULL,
+          code_hash TEXT,
+          masked_phone TEXT,
+          session_id TEXT,
+          verified BOOLEAN NOT NULL DEFAULT false,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS plans (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          price_kes INTEGER NOT NULL DEFAULT 0,
+          duration_days INTEGER NOT NULL DEFAULT 30,
+          monthly_message_limit INTEGER NOT NULL DEFAULT 300,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          active BOOLEAN NOT NULL DEFAULT true
+        )
+      `);
+
+      const planCount = await pool
+        .query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM plans`)
+        .catch(() => ({ rows: [{ cnt: '1' }] }));
+      if (Number(planCount.rows[0]?.cnt || 0) === 0) {
+        await pool
+          .query(
+            `INSERT INTO plans (id, name, description, price_kes, duration_days, monthly_message_limit, sort_order, active)
+             VALUES
+               ('free-starter', 'Free Starter', 'Included automatically on signup · Always-online 24/7 bot', 0, 365, 300, 1, true),
+               ('starter', 'Starter Plan', 'For solo sellers & side hustles', 999, 30, 2500, 2, true),
+               ('pro', 'Pro Automation', 'For active shops & service teams', 2499, 30, 15000, 3, true),
+               ('enterprise', 'Enterprise Scale', 'For high-volume customer desks', 5999, 30, 100000, 4, true)
+             ON CONFLICT (id) DO NOTHING`
+          )
+          .catch(() => {});
+      }
 
       schemaEnsured = true;
     } catch (err) {
