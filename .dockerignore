@@ -1,5 +1,6 @@
 node_modules
-**/node_modules
+dist
+.tmp-tests
 .git
 .gitignore
 .aistudio
@@ -8,10 +9,6 @@ node_modules
 .replit
 .replitignore
 public/assets/aistudio
-artifacts/mockup-sandbox
-artifacts/api-server/dist
-artifacts/api-server/.tmp-tests
-artifacts/web/dist
 **/*.tsbuildinfo
 *.log
 .env
