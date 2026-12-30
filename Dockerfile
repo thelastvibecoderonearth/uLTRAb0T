@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
@@ -36,6 +34,9 @@ RUN printf '%s\n' \
   '  "name": "ultimate-bot-railway",' \
   '  "private": true,' \
   '  "type": "module",' \
+  '  "scripts": {' \
+  '    "start": "node --enable-source-maps ./artifacts/api-server/dist/index.mjs"' \
+  '  },' \
   '  "dependencies": {' \
   '    "@hapi/boom": "10.0.1",' \
   '    "@whiskeysockets/baileys": "7.0.0-rc14",' \
