@@ -55,6 +55,7 @@ import {
   getStoredWorkerConfig,
   listWorkerIntegrationHistory,
   runSafeRouteTest,
+  runUnsignedRouteCheck,
   saveStoredWorkerUrl,
 } from './worker-intelligence.js';
 import { getWorkerInstanceId, getWorkerLeaseOwner } from './worker-lease.js';
@@ -641,8 +642,8 @@ export async function handleWebApiRequest(
         const ai = await executeOpenRouterGateway(ctx.pool, {
           feature: 'chat',
           complexity: 'simple_greeting',
-          maxTokens: 220,
-          timeoutMs: 8_000,
+          maxTokens: 280,
+          timeoutMs: 18_000,
           cacheKey: `helper:${question.toLowerCase()}`,
           cacheScope: 'helper_ai',
           cacheTtlSeconds: 6 * 3600,
@@ -2085,7 +2086,40 @@ export async function handleWebApiRequest(
 
       if (method === 'POST' && pathname === '/api/admin/ai-pool/test-all') {
         const out = await testAllOpenRouterPoolKeys(ctx.pool);
-        sendJson(res, 200, { ...out, ok: true });
+        sendJson(res, 200, {
+          ...out,
+          tested: out.testedCount,
+          active: out.activeCount,
+          ok: true,
+        });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/ai-pool/test-reply') {
+        const body = await readJsonBody(req);
+        const prompt =
+          typeof body.prompt === 'string' && body.prompt.trim()
+            ? body.prompt.trim().slice(0, 300)
+            : 'Reply with a single short friendly sentence confirming you are online.';
+        const ai = await executeOpenRouterGateway(ctx.pool, {
+          feature: 'chat',
+          complexity: 'simple_greeting',
+          maxTokens: 200,
+          timeoutMs: 18_000,
+          messages: [
+            { role: 'system', content: 'You are Ultimate Bot. Reply briefly in plain text.' },
+            { role: 'user', content: prompt },
+          ],
+        });
+        sendJson(res, 200, {
+          ok: ai.ok,
+          reply: ai.text ?? null,
+          modelId: ai.modelId ?? null,
+          providerName: ai.providerName ?? null,
+          latencyMs: ai.latencyMs,
+          error: ai.error ?? null,
+          attempts: ai.attempts,
+        });
         return true;
       }
 
@@ -2248,15 +2282,20 @@ export async function handleWebApiRequest(
 
       if (method === 'POST' && pathname === '/api/admin/worker-intel/test-route') {
         const body = await readJsonBody(req);
-        const out = await runSafeRouteTest(ctx.pool, {
-          path: String(body.path || '/health'),
-          method: typeof body.method === 'string' ? body.method : undefined,
-        });
+        const requestedPath = String(body.path || '/health');
+        const isUnsignedCheck =
+          Boolean(body.negativeUnsignedCheck) || requestedPath === '__unsigned_401__';
+        const out = isUnsignedCheck
+          ? await runUnsignedRouteCheck(ctx.pool)
+          : await runSafeRouteTest(ctx.pool, {
+              path: requestedPath,
+              method: typeof body.method === 'string' ? body.method : undefined,
+            });
         sendJson(res, 200, {
           ok: out.ok,
           path: out.path,
           method: out.method,
-          status: out.status ?? 200,
+          status: out.status ?? null,
           latencyMs: out.latencyMs,
           summary: out.summary,
           preview: out.responsePreview ?? null,

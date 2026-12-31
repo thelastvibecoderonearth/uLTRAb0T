@@ -76,17 +76,20 @@ function taskSuitabilityBonus(model: OpenRouterRegistryRecord, task: AiTaskType,
   let bonus = 0;
 
   if (complexity === 'simple_greeting' || complexity === 'translation' || complexity === 'summarization') {
-    // Prefer lightweight, ultra-fast low-overhead models for simple greetings, translations, and compact summaries
-    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 44;
-    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 38;
-    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 30;
+    // Prefer fast direct-text free models that reliably populate message.content on short token budgets
+    if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 44;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 40;
+    else if (id === 'openrouter/free') bonus += 32;
+    else if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 26;
     else if (/(?:lite|mini|nano|flash|lightning|1\.7b|3b|4b|8b)/i.test(id)) bonus += 18;
     else if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus -= 16;
   } else if (complexity === 'standard_chat') {
-    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 32;
-    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 28;
-    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 24;
-    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 22;
+    if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 36;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 30;
+    else if (id === 'google/gemma-4-31b-it:free') bonus += 26;
+    else if (id === 'openrouter/free') bonus += 24;
+    else if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 22;
+    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 20;
     else if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus -= 6;
   } else if (complexity === 'complex_reasoning') {
     if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus += 40;
@@ -95,11 +98,12 @@ function taskSuitabilityBonus(model: OpenRouterRegistryRecord, task: AiTaskType,
   }
 
   if (task === 'general_chat') {
-    if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 28;
-    else if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 24;
-    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 20;
-    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 18;
-    else if (id === 'openrouter/free') bonus += 10;
+    if (id === 'google/gemma-4-26b-a4b-it:free') bonus += 32;
+    else if (id === 'liquid/lfm-3-1.7b:free') bonus += 26;
+    else if (id === 'google/gemma-4-31b-it:free') bonus += 22;
+    else if (id === 'openrouter/free') bonus += 20;
+    else if (id === 'nvidia/nemotron-3.5-lightning:free') bonus += 18;
+    else if (id === 'nvidia/nemotron-3.5-super-vl:free') bonus += 16;
   } else if (task === 'advanced_reasoning') {
     if (id === 'nvidia/nemotron-3-ultra-550b-a55b:free') bonus += 35;
     else if (id === 'recursive/flint-v1.1:free' || id === '~recursive/flint-latest:free') bonus += 26;
@@ -204,7 +208,8 @@ export function isModelEligibleForTask(
   if (task === 'structured_tool_calling') {
     return (
       model.apiContract === 'toolcall' ||
-      (CHAT_CONTRACTS.has(model.apiContract) && model.supportedParameters.includes('tools'))
+      (CHAT_CONTRACTS.has(model.apiContract) &&
+        (model.supportedParameters.includes('tools') || model.supportedParameters.includes('structured_outputs')))
     );
   }
   if (task === 'embeddings_retrieval') {

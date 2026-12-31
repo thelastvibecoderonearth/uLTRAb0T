@@ -275,6 +275,88 @@ function extractGatewayChoiceText(choice: unknown): string {
   return '';
 }
 
+export interface OpenRouterJsonSchemaFormat {
+  type: 'json_schema';
+  json_schema: {
+    name: string;
+    strict: true;
+    schema: Record<string, unknown>;
+  };
+}
+
+export function isUnsupportedStructuredParamError(status: number, bodyText: string): boolean {
+  if (status !== 400 && status !== 404 && status !== 422) return false;
+  return /no endpoints found|does not support|not supported|unsupported parameter|unknown.*plugin|response[-_ ]?format|structured[-_ ]?output|require[-_ ]?parameters|response[-_ ]?healing|json[-_ ]?schema/i.test(
+    bodyText
+  );
+}
+
+export function parseStructuredJson<T = Record<string, unknown>>(raw: string): T | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    // Strip optional markdown code fences or surrounding prose when a fallback model lacks strict mode
+  }
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(unfenced) as T;
+  } catch {
+    // Try extracting the outermost JSON object/array
+  }
+  const objStart = unfenced.indexOf('{');
+  const objEnd = unfenced.lastIndexOf('}');
+  if (objStart >= 0 && objEnd > objStart) {
+    try {
+      return JSON.parse(unfenced.slice(objStart, objEnd + 1)) as T;
+    } catch {
+      // fall through
+    }
+  }
+  const arrStart = unfenced.indexOf('[');
+  const arrEnd = unfenced.lastIndexOf(']');
+  if (arrStart >= 0 && arrEnd > arrStart) {
+    try {
+      return JSON.parse(unfenced.slice(arrStart, arrEnd + 1)) as T;
+    } catch {
+      // fall through
+    }
+  }
+  return null;
+}
+
+export function buildOpenRouterChatBody(params: {
+  model: string;
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: unknown }>;
+  maxTokens: number;
+  temperature?: number;
+  responseFormat?: OpenRouterJsonSchemaFormat;
+  requireParameters?: boolean;
+  responseHealing?: boolean;
+  useStructured?: boolean;
+}): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages,
+    max_tokens: params.maxTokens,
+    ...(params.temperature !== undefined ? { temperature: params.temperature } : {}),
+  };
+  if (params.responseFormat && params.useStructured !== false) {
+    body.response_format = params.responseFormat;
+    if (params.requireParameters !== false) {
+      body.provider = { require_parameters: true };
+    }
+    if (params.responseHealing !== false) {
+      body.plugins = [{ id: 'response-healing' }];
+    }
+  }
+  return body;
+}
+
 export interface GatewayChatRequest {
   feature: AiUsageFeature;
   userId?: string | null;
@@ -285,6 +367,9 @@ export interface GatewayChatRequest {
   temperature?: number;
   timeoutMs?: number;
   preferredModelId?: string | null;
+  responseFormat?: OpenRouterJsonSchemaFormat;
+  requireParameters?: boolean;
+  responseHealing?: boolean;
   cacheKey?: string;
   cacheScope?: string;
   cacheTtlSeconds?: number;
@@ -295,6 +380,8 @@ export interface GatewayChatRequest {
 export interface GatewayChatResult {
   ok: boolean;
   text?: string;
+  parsedJson?: unknown;
+  usedStructuredOutput?: boolean;
   modelId?: string;
   providerName?: string;
   cached?: boolean;
@@ -335,7 +422,12 @@ export async function executeOpenRouterGateway(
     // 1. Check safe response cache first (0 tokens & 0 API requests)
     if (req.cacheKey && controlCfg.responseCacheEnabled) {
       const hit = await getCachedAiResponse(pool, req.cacheKey);
-      if (hit && (!req.validateReply || req.validateReply(hit.text))) {
+      const cachedParsed = req.responseFormat && hit ? parseStructuredJson(hit.text) : undefined;
+      if (
+        hit &&
+        (!req.responseFormat || cachedParsed !== null) &&
+        (!req.validateReply || req.validateReply(hit.text))
+      ) {
         const latencyMs = Date.now() - startedAt;
         void recordAiUsageTelemetry(pool, {
           userId: req.userId,
@@ -353,6 +445,7 @@ export async function executeOpenRouterGateway(
         return {
           ok: true,
           text: hit.text,
+          ...(req.responseFormat ? { parsedJson: cachedParsed } : {}),
           modelId: hit.modelId,
           providerName: 'Response Cache',
           cached: true,
@@ -397,28 +490,45 @@ export async function executeOpenRouterGateway(
     const regMap = new Map(registryAll.map((r) => [r.modelId.toLowerCase(), r]));
     const enforceFree = controlCfg.freeOnlyMode || !controlCfg.allowPaidFallback;
 
-    const candidateModels = Array.from(
+    const rawCandidates = Array.from(
       new Set([
         ...(req.preferredModelId ? [req.preferredModelId] : []),
         ...selector.candidateIds,
-        ...(enforceFree ? ['nvidia/nemotron-3.5-lightning:free', 'google/gemma-4-26b-a4b-it:free', 'openrouter/free'] : []),
+        ...(enforceFree
+          ? [
+              'nvidia/nemotron-3.5-super-vl:free',
+              'google/gemma-4-26b-a4b-it:free',
+              'liquid/lfm-3-1.7b:free',
+              'google/gemma-4-31b-it:free',
+              'openrouter/free',
+              'nvidia/nemotron-3.5-lightning:free',
+            ]
+          : []),
       ])
-    )
-      .filter((m) => {
-        if (!controlCfg.useOpenRouterFreeRouter && m.toLowerCase() === 'openrouter/free') return false;
-        const reg = regMap.get(m.toLowerCase());
-        if (enforceFree) {
-          if (!isFreeVariantSlug(m)) return false;
-          if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
-            return false;
-          }
-        }
-        if (reg && (!reg.adminEnabled || reg.status === 'DISABLED_BY_ADMIN' || reg.status === 'EXPIRED_REMOVED' || reg.status === 'UNSUPPORTED')) {
+    ).filter((m) => {
+      if (!controlCfg.useOpenRouterFreeRouter && m.toLowerCase() === 'openrouter/free') return false;
+      const reg = regMap.get(m.toLowerCase());
+      if (enforceFree) {
+        if (!isFreeVariantSlug(m)) return false;
+        if (reg && (!reg.freeVerified || reg.status === 'NO_LONGER_FREE' || reg.status === 'EXPIRED_REMOVED')) {
           return false;
         }
-        return true;
-      })
-      .slice(0, controlCfg.singleModelLock ? 1 : 4);
+      }
+      if (reg && (!reg.adminEnabled || reg.status === 'DISABLED_BY_ADMIN' || reg.status === 'EXPIRED_REMOVED' || reg.status === 'UNSUPPORTED')) {
+        return false;
+      }
+      return true;
+    });
+
+    // When a JSON Schema is requested, prioritize models that advertise OpenRouter structured_outputs support
+    const orderedByCapability = req.responseFormat
+      ? [
+          ...rawCandidates.filter((m) => regMap.get(m.toLowerCase())?.supportedParameters.includes('structured_outputs')),
+          ...rawCandidates.filter((m) => !regMap.get(m.toLowerCase())?.supportedParameters.includes('structured_outputs')),
+        ]
+      : rawCandidates;
+
+    const candidateModels = orderedByCapability.slice(0, controlCfg.singleModelLock ? 1 : 8);
 
     // Budget gatekeeper before sending any external OpenRouter call
     const firstModel = candidateModels[0] || '';
@@ -457,25 +567,34 @@ export async function executeOpenRouterGateway(
     const attempts: GatewayChatResult['attempts'] = [];
     const maxTokens = Math.min(
       controlCfg.maxOutputTokensDefault,
-      Math.max(32, req.maxTokens ?? (complexity === 'simple_greeting' ? 240 : controlCfg.maxOutputTokensDefault))
+      Math.max(64, req.maxTokens ?? (complexity === 'simple_greeting' ? 260 : controlCfg.maxOutputTokensDefault))
     );
+    const overallBudgetMs = Math.max(8_000, Math.min(25_000, req.timeoutMs ?? 18_000));
+    const overallDeadline = startedAt + overallBudgetMs;
 
     if (openrouterKeys.length > 0 && candidateModels.length > 0) {
       const slotDelay = getKeyWaitSlotDelayMs(openrouterKeys);
       if (slotDelay > 0) await new Promise((r) => setTimeout(r, slotDelay));
 
-      const maxCalls = controlCfg.singleModelLock ? 3 : 4;
+      const maxCalls = controlCfg.singleModelLock ? 2 : 6;
+      const failedModelsThisCall = new Set<string>();
       let callsSent = 0;
 
       for (const apiKey of openrouterKeys.slice(0, 3)) {
-        if (callsSent >= maxCalls) break;
+        if (callsSent >= maxCalls || Date.now() >= overallDeadline) break;
         const orderedModels = [
-          ...candidateModels.filter((m) => !isGatewayModelCoolingDown(apiKey, m)),
-          ...candidateModels.filter((m) => isGatewayModelCoolingDown(apiKey, m)),
-        ].slice(0, controlCfg.singleModelLock ? 1 : 3);
+          ...candidateModels.filter((m) => !isGatewayModelCoolingDown(apiKey, m) && !failedModelsThisCall.has(m.toLowerCase())),
+          ...candidateModels.filter((m) => isGatewayModelCoolingDown(apiKey, m) && !failedModelsThisCall.has(m.toLowerCase())),
+        ].slice(0, controlCfg.singleModelLock ? 1 : 6);
 
         for (const model of orderedModels) {
           if (callsSent >= maxCalls) break;
+          const remainingMs = overallDeadline - Date.now();
+          if (remainingMs < 2_500) break;
+          const perAttemptTimeoutMs = Math.max(
+            2_500,
+            Math.min(remainingMs, candidateModels.length > 1 ? 8_500 : 12_000)
+          );
           const reg = regMap.get(model.toLowerCase()) || null;
           const isFreeModel = Boolean(isFreeVariantSlug(model) && (!reg || reg.freeVerified));
           const gate = await evaluateAiBudgetGate(pool, {
@@ -490,67 +609,160 @@ export async function executeOpenRouterGateway(
             continue;
           }
 
+          const supportsStructured =
+            !reg ||
+            reg.supportedParameters.length === 0 ||
+            reg.supportedParameters.includes('structured_outputs');
+          const tryStructuredFirst = Boolean(req.responseFormat) && (supportsStructured || req.requireParameters === true);
+
           callsSent += 1;
           const t0 = Date.now();
           trackKeyInFlight(apiKey, 1);
           try {
-            const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`,
-                'HTTP-Referer': publicAppUrl,
-                'X-Title': 'Ultimate Bot',
-              },
-              body: JSON.stringify({
-                model,
-                messages: req.messages,
-                max_tokens: maxTokens,
-                ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-              }),
-              signal: AbortSignal.timeout(req.timeoutMs ?? 12_000),
-            });
-            const stepMs = Date.now() - t0;
+            let usedStructuredForAttempt = tryStructuredFirst;
+            const sendAttempt = (useStructured: boolean, timeoutMs: number) =>
+              fetch('https://openrouter.ai/api/v1/chat/completions', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${apiKey}`,
+                  'HTTP-Referer': publicAppUrl,
+                  'X-Title': 'Ultimate Bot',
+                },
+                body: JSON.stringify(
+                  buildOpenRouterChatBody({
+                    model,
+                    messages: req.messages,
+                    maxTokens,
+                    temperature: req.temperature,
+                    responseFormat: req.responseFormat,
+                    requireParameters: req.requireParameters,
+                    responseHealing: req.responseHealing,
+                    useStructured,
+                  })
+                ),
+                signal: AbortSignal.timeout(timeoutMs),
+              });
+
+            let res = await sendAttempt(usedStructuredForAttempt, perAttemptTimeoutMs);
+            let stepMs = Date.now() - t0;
 
             if (!res.ok) {
-              const errText = await res.text().catch(() => '');
-              recordOpenRouterCall(res.status, errText, apiKey, pool);
-              if (res.status === 429) {
-                markGatewayModelCooldown(apiKey, model, 60_000, 'rate_limit');
-              } else if (res.status === 404) {
-                markGatewayModelCooldown(apiKey, model, 60 * 60_000, 'not_found');
-              } else if (res.status === 402) {
-                markGatewayModelCooldown(apiKey, model, 20 * 60_000, 'credit_limit');
+              let errText = await res.text().catch(() => '');
+              // If the chosen model/provider rejects response_format, require_parameters, or response-healing,
+              // retry once without those extra fields (unless the caller strictly mandated requireParameters).
+              if (
+                usedStructuredForAttempt &&
+                req.requireParameters !== true &&
+                isUnsupportedStructuredParamError(res.status, errText) &&
+                callsSent < maxCalls &&
+                overallDeadline - Date.now() >= 3_500
+              ) {
+                callsSent += 1;
+                usedStructuredForAttempt = false;
+                res = await sendAttempt(false, Math.max(2_500, Math.min(overallDeadline - Date.now(), 8_000)));
+                stepMs = Date.now() - t0;
+                if (!res.ok) {
+                  errText = await res.text().catch(() => '');
+                }
               }
-              const errSummary = `HTTP ${res.status}: ${errText.slice(0, 120)}`;
-              attempts.push({ provider: 'OpenRouter', model, ok: false, latencyMs: stepMs, error: errSummary });
-              void recordAiUsageTelemetry(pool, {
-                userId: req.userId,
-                modelId: model,
-                feature: req.feature,
-                promptTokens: 0,
-                completionTokens: 0,
-                estimatedCostUsd: 0,
-                isFree: isFreeModel,
-                apiKey,
-                status: 'error',
-                latencyMs: stepMs,
-                errorReason: errSummary,
-              });
-              if (res.status === 401 || res.status === 403) break;
-              if (res.status === 429 && /per[- ]?day|daily|requests per day/i.test(errText)) break;
-              continue;
+
+              if (!res.ok) {
+                recordOpenRouterCall(res.status, errText, apiKey, pool);
+                if (res.status === 429) {
+                  markGatewayModelCooldown(apiKey, model, 60_000, 'rate_limit');
+                } else if (res.status === 404 && !isUnsupportedStructuredParamError(res.status, errText)) {
+                  markGatewayModelCooldown(apiKey, model, 60 * 60_000, 'not_found');
+                  failedModelsThisCall.add(model.toLowerCase());
+                } else if (res.status === 402) {
+                  markGatewayModelCooldown(apiKey, model, 20 * 60_000, 'credit_limit');
+                } else if (res.status >= 500) {
+                  markGatewayModelCooldown(apiKey, model, 2 * 60_000, 'server_error');
+                  failedModelsThisCall.add(model.toLowerCase());
+                }
+                const errSummary = `HTTP ${res.status}: ${errText.slice(0, 120)}`;
+                attempts.push({ provider: 'OpenRouter', model, ok: false, latencyMs: stepMs, error: errSummary });
+                void recordAiUsageTelemetry(pool, {
+                  userId: req.userId,
+                  modelId: model,
+                  feature: req.feature,
+                  promptTokens: 0,
+                  completionTokens: 0,
+                  estimatedCostUsd: 0,
+                  isFree: isFreeModel,
+                  apiKey,
+                  status: 'error',
+                  latencyMs: stepMs,
+                  errorReason: errSummary,
+                });
+                if (res.status === 401 || res.status === 403) break;
+                if (res.status === 429 && /per[- ]?day|daily|requests per day/i.test(errText)) break;
+                continue;
+              }
             }
 
             recordOpenRouterCall(res.status, undefined, apiKey, pool);
             const json = (await res.json()) as {
               model?: string;
-              choices?: Array<{ message?: { content?: unknown }; text?: unknown }>;
+              choices?: Array<{ message?: { content?: unknown; reasoning?: unknown }; text?: unknown; finish_reason?: string }>;
               usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
             };
-            const text = extractGatewayChoiceText(json.choices?.[0]);
-            if (!text || (req.validateReply && !req.validateReply(text))) {
-              attempts.push({ provider: 'OpenRouter', model, ok: false, latencyMs: stepMs, error: 'Empty or invalid reply' });
+            const firstChoice = json.choices?.[0];
+            const text = extractGatewayChoiceText(firstChoice);
+            const parsedJson = req.responseFormat ? parseStructuredJson(text) : undefined;
+            const failedJsonParse = Boolean(req.responseFormat && text && parsedJson === null);
+            if (!text || failedJsonParse || (req.validateReply && !req.validateReply(text))) {
+              const hasReasoningOnly = Boolean(
+                !text &&
+                  firstChoice?.message &&
+                  typeof firstChoice.message.reasoning === 'string' &&
+                  firstChoice.message.reasoning.trim().length > 0
+              );
+              const reasonTag = hasReasoningOnly
+                ? 'reasoning_only_empty_content'
+                : failedJsonParse
+                  ? 'invalid_structured_json'
+                  : 'empty_or_invalid_reply';
+              markGatewayModelCooldown(
+                apiKey,
+                model,
+                hasReasoningOnly ? 10 * 60_000 : failedJsonParse ? 60_000 : 2 * 60_000,
+                reasonTag
+              );
+              failedModelsThisCall.add(model.toLowerCase());
+              void pool
+                .query(
+                  `UPDATE openrouter_model_registry
+                   SET fail_count = fail_count + 1, consecutive_failures = consecutive_failures + 1,
+                       last_failure_reason = $1, cooldown_until = NOW() + INTERVAL '5 minutes', updated_at = NOW()
+                   WHERE model_id = $2`,
+                  [reasonTag, model]
+                )
+                .catch(() => {});
+              void recordAiUsageTelemetry(pool, {
+                userId: req.userId,
+                modelId: model,
+                feature: req.feature,
+                promptTokens: json.usage?.prompt_tokens ?? estInputTokens,
+                completionTokens: json.usage?.completion_tokens ?? 0,
+                estimatedCostUsd: 0,
+                isFree: isFreeModel,
+                apiKey,
+                status: 'error',
+                latencyMs: stepMs,
+                errorReason: reasonTag,
+              });
+              attempts.push({
+                provider: 'OpenRouter',
+                model,
+                ok: false,
+                latencyMs: stepMs,
+                error: hasReasoningOnly
+                  ? 'Model returned reasoning only with empty text'
+                  : failedJsonParse
+                    ? 'Model returned malformed JSON instead of matching schema'
+                    : 'Empty or invalid reply',
+              });
               continue;
             }
 
@@ -620,6 +832,7 @@ export async function executeOpenRouterGateway(
             return {
               ok: true,
               text,
+              ...(req.responseFormat ? { parsedJson, usedStructuredOutput: usedStructuredForAttempt } : {}),
               modelId: resolvedModel,
               providerName: 'OpenRouter',
               cached: false,
@@ -633,6 +846,32 @@ export async function executeOpenRouterGateway(
           } catch (err) {
             const stepMs = Date.now() - t0;
             const msg = err instanceof Error ? err.message.slice(0, 120) : 'Request failed';
+            if (perAttemptTimeoutMs >= 5_000) {
+              markGatewayModelCooldown(apiKey, model, 90_000, 'timeout_or_network');
+              void pool
+                .query(
+                  `UPDATE openrouter_model_registry
+                   SET fail_count = fail_count + 1, consecutive_failures = consecutive_failures + 1,
+                       last_failure_reason = $1, cooldown_until = NOW() + INTERVAL '90 seconds', updated_at = NOW()
+                   WHERE model_id = $2`,
+                  [msg.slice(0, 120), model]
+                )
+                .catch(() => {});
+            }
+            failedModelsThisCall.add(model.toLowerCase());
+            void recordAiUsageTelemetry(pool, {
+              userId: req.userId,
+              modelId: model,
+              feature: req.feature,
+              promptTokens: 0,
+              completionTokens: 0,
+              estimatedCostUsd: 0,
+              isFree: isFreeModel,
+              apiKey,
+              status: 'error',
+              latencyMs: stepMs,
+              errorReason: msg,
+            });
             attempts.push({ provider: 'OpenRouter', model, ok: false, latencyMs: stepMs, error: msg });
           } finally {
             trackKeyInFlight(apiKey, -1);
@@ -693,6 +932,7 @@ export async function executeOpenRouterGateway(
               messages: req.messages,
               max_tokens: maxTokens,
               ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+              ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
             }),
             signal: AbortSignal.timeout(req.timeoutMs ?? 12_000),
           });
@@ -704,7 +944,8 @@ export async function executeOpenRouterGateway(
             usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
           };
           const text = extractGatewayChoiceText(json.choices?.[0]);
-          if (!text || (req.validateReply && !req.validateReply(text))) continue;
+          const parsedJson = req.responseFormat ? parseStructuredJson(text) : undefined;
+          if (!text || (req.responseFormat && parsedJson === null) || (req.validateReply && !req.validateReply(text))) continue;
           const promptTokens = json.usage?.prompt_tokens ?? estInputTokens;
           const completionTokens = json.usage?.completion_tokens ?? estimateTextTokens(text);
           const costUsd = Math.round(((promptTokens * 0.0000003) + (completionTokens * 0.0000012)) * 1_000_000) / 1_000_000;
@@ -725,6 +966,7 @@ export async function executeOpenRouterGateway(
           return {
             ok: true,
             text,
+            ...(req.responseFormat ? { parsedJson, usedStructuredOutput: true } : {}),
             modelId: json.model || p.default_model,
             providerName: p.name,
             cached: false,

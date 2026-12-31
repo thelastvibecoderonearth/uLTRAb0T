@@ -727,6 +727,44 @@ export async function discoverWorkerEndpoint(
   return snapshot;
 }
 
+export async function runUnsignedRouteCheck(
+  pool: Pool,
+  params?: { workerUrl?: string }
+): Promise<RouteTestResult> {
+  const target = await resolveTargetBaseUrl(pool, params?.workerUrl);
+  if (!target.ok) {
+    return {
+      routeId: 'auth_unsigned_rejection',
+      path: '/internal/worker/health',
+      method: 'GET (unsigned)',
+      ok: false,
+      status: null,
+      latencyMs: 0,
+      summary: target.error,
+      error: target.error,
+    };
+  }
+  const unsignedCheck = await safeJsonFetch(`${target.baseUrl}/internal/worker/health`, {
+    method: 'GET',
+    signed: false,
+    timeoutMs: 6_000,
+  });
+  const passed = unsignedCheck.status === 401;
+  return {
+    routeId: 'auth_unsigned_rejection',
+    path: '/internal/worker/health',
+    method: 'GET (unsigned)',
+    ok: passed,
+    status: unsignedCheck.status,
+    latencyMs: unsignedCheck.latencyMs,
+    summary: passed
+      ? `Unsigned GET /internal/worker/health strictly rejected with HTTP 401 in ${unsignedCheck.latencyMs}ms`
+      : `Security warning: expected HTTP 401 for unsigned request, got ${unsignedCheck.status ?? 'network error'}`,
+    responsePreview: unsignedCheck.json ?? null,
+    ...(passed ? {} : { error: 'Unsigned internal endpoint did not return 401' }),
+  };
+}
+
 export async function runSafeRouteTest(
   pool: Pool,
   params: { routeId?: string; path?: string; method?: string; workerUrl?: string }

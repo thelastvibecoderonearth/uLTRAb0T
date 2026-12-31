@@ -1,7 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Pool } from 'pg';
-import { executeOpenRouterGateway } from './openrouter-gateway.js';
+import {
+  executeOpenRouterGateway,
+  parseStructuredJson,
+  type OpenRouterJsonSchemaFormat,
+} from './openrouter-gateway.js';
 import { getWorkerActivitySnapshot } from './worker-activity.js';
 import {
   discoverWorkerEndpoint,
@@ -11,6 +15,49 @@ import {
 } from './worker-intelligence.js';
 import { getWorkerLeaseOwner } from './worker-lease.js';
 import { WORKER_VERSION } from './worker-meta.js';
+
+const WORKER_FINDING_SCHEMA: OpenRouterJsonSchemaFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'worker_engineering_finding',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Concise finding title' },
+        severity: { type: 'string', enum: ['low', 'medium', 'high', 'critical'] },
+        rootCause: { type: 'string', description: 'Technical root cause grounded in telemetry' },
+        affectedFiles: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Relative paths under server/whatsapp/',
+        },
+        recommendedFix: { type: 'string', description: 'Minimal safe remediation step' },
+      },
+      required: ['title', 'severity', 'rootCause', 'affectedFiles', 'recommendedFix'],
+      additionalProperties: false,
+    },
+  },
+};
+
+const WORKER_PATCH_PROPOSAL_SCHEMA: OpenRouterJsonSchemaFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'worker_patch_proposal',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: 'One-line summary of the minimal fix' },
+        patchSearch: { type: 'string', description: 'Exact verbatim substring from sourceExcerpt' },
+        patchReplace: { type: 'string', description: 'Safe replacement substring' },
+        patchDiff: { type: 'string', description: 'Unified diff preview' },
+      },
+      required: ['summary', 'patchSearch', 'patchReplace', 'patchDiff'],
+      additionalProperties: false,
+    },
+  },
+};
 
 export type WorkerIssueSeverity = 'critical' | 'high' | 'medium' | 'low';
 
@@ -468,11 +515,12 @@ export async function runAiWorkerEngineeringAnalysis(
       maxTokens: 700,
       temperature: 0.15,
       timeoutMs: 22_000,
+      responseFormat: WORKER_FINDING_SCHEMA,
       messages: [
         {
           role: 'system',
           content:
-            'You are a senior Node.js/TypeScript distributed systems engineer reviewing anonymized telemetry from a WhatsApp Baileys Railway worker. Respond ONLY with strict JSON (no markdown fences): {"title":"...","severity":"low|medium|high|critical","rootCause":"...","affectedFiles":["..."],"recommendedFix":"..."}. Be concise, accurate, never invent URLs or secrets.',
+            'You are a senior Node.js/TypeScript distributed systems engineer reviewing anonymized telemetry from a WhatsApp Baileys Railway worker. Be concise, accurate, and never invent URLs or secrets.',
         },
         {
           role: 'user',
@@ -484,30 +532,27 @@ export async function runAiWorkerEngineeringAnalysis(
     if (gatewayRes.ok && gatewayRes.text) {
       usedAi = true;
       modelUsed = gatewayRes.modelId || 'openrouter';
-      try {
-        const cleaned = gatewayRes.text.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
-        const parsed = JSON.parse(cleaned) as Partial<WorkerEngineeringFinding>;
-        if (parsed.title && parsed.rootCause && parsed.recommendedFix) {
-          combinedFindings.unshift({
-            issueKey: `ai_review_${Date.now()}`,
-            title: String(parsed.title).slice(0, 160),
-            severity:
-              parsed.severity === 'critical' ||
-              parsed.severity === 'high' ||
-              parsed.severity === 'medium' ||
-              parsed.severity === 'low'
-                ? parsed.severity
-                : 'medium',
-            source: 'ai_openrouter',
-            rootCause: String(parsed.rootCause).slice(0, 1500),
-            affectedFiles: Array.isArray(parsed.affectedFiles)
-              ? parsed.affectedFiles.map((f) => String(f)).slice(0, 8)
-              : ['server/whatsapp/session-manager.ts'],
-            recommendedFix: String(parsed.recommendedFix).slice(0, 1500),
-          });
-        }
-      } catch {
-        aiError = 'AI returned non-JSON advisory text; deterministic findings preserved.';
+      const parsed = (gatewayRes.parsedJson ?? parseStructuredJson(gatewayRes.text)) as Partial<WorkerEngineeringFinding> | null;
+      if (parsed && parsed.title && parsed.rootCause && parsed.recommendedFix) {
+        combinedFindings.unshift({
+          issueKey: `ai_review_${Date.now()}`,
+          title: String(parsed.title).slice(0, 160),
+          severity:
+            parsed.severity === 'critical' ||
+            parsed.severity === 'high' ||
+            parsed.severity === 'medium' ||
+            parsed.severity === 'low'
+              ? parsed.severity
+              : 'medium',
+          source: 'ai_openrouter',
+          rootCause: String(parsed.rootCause).slice(0, 1500),
+          affectedFiles: Array.isArray(parsed.affectedFiles)
+            ? parsed.affectedFiles.map((f) => String(f)).slice(0, 8)
+            : ['server/whatsapp/session-manager.ts'],
+          recommendedFix: String(parsed.recommendedFix).slice(0, 1500),
+        });
+      } else {
+        aiError = 'AI returned schema-invalid advisory output; deterministic findings preserved.';
       }
     } else {
       aiError = gatewayRes.error || 'OpenRouter text reasoning unavailable; deterministic engineering report generated with 0 credits.';
@@ -586,11 +631,12 @@ export async function generateAiPatchProposal(
     maxTokens: 900,
     temperature: 0.1,
     timeoutMs: 25_000,
+    responseFormat: WORKER_PATCH_PROPOSAL_SCHEMA,
     messages: [
       {
         role: 'system',
         content:
-          'You are a careful TypeScript engineer generating a MINIMAL, SAFE search-and-replace patch inside a single file. Output strict JSON only: {"summary":"...","patchSearch":"exact verbatim substring from file","patchReplace":"safe replacement substring","patchDiff":"unified diff preview"}. Never invent APIs or weaken auth/HMAC/SSRF/DB safety.',
+          'You are a careful TypeScript engineer generating a MINIMAL, SAFE search-and-replace patch inside a single file. Never invent APIs or weaken auth/HMAC/SSRF/DB safety.',
       },
       {
         role: 'user',
@@ -612,13 +658,15 @@ export async function generateAiPatchProposal(
   }
 
   try {
-    const cleaned = gatewayRes.text.replace(/^```(?:json)?/i, '').replace(/```$/i, '').trim();
-    const parsed = JSON.parse(cleaned) as {
+    const parsed = (gatewayRes.parsedJson ?? parseStructuredJson(gatewayRes.text)) as {
       summary?: string;
       patchSearch?: string;
       patchReplace?: string;
       patchDiff?: string;
-    };
+    } | null;
+    if (!parsed) {
+      return { ok: false, error: 'AI response could not be parsed as a valid structured patch.' };
+    }
 
     const patchSearch = typeof parsed.patchSearch === 'string' ? parsed.patchSearch : '';
     const patchReplace = typeof parsed.patchReplace === 'string' ? parsed.patchReplace : '';

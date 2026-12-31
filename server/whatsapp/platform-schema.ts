@@ -146,13 +146,64 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
           wa_message_id TEXT,
           direction TEXT NOT NULL,
           content TEXT NOT NULL DEFAULT '',
-          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (session_id, wa_message_id, direction)
         )
       `);
       await pool.query(`
         CREATE INDEX IF NOT EXISTS idx_bot_messages_session_jid_created
         ON bot_messages (session_id, remote_jid, created_at DESC)
       `).catch(() => {});
+
+      // Self-healing unique index for pre-existing databases created without UNIQUE (session_id, wa_message_id, direction)
+      const ensureBotMessagesUniqueSql = `
+        DO $$
+        BEGIN
+          IF NOT EXISTS (
+            SELECT 1
+            FROM pg_index i
+            JOIN pg_class t ON t.oid = i.indrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE t.relname = 'bot_messages'
+              AND n.nspname = current_schema()
+              AND i.indisunique
+              AND i.indpred IS NULL
+              AND (
+                SELECT array_agg(a.attname::text ORDER BY k.ord)
+                FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord)
+                JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
+              ) = ARRAY['session_id', 'wa_message_id', 'direction']
+          ) THEN
+            CREATE UNIQUE INDEX uq_bot_messages_session_wa_dir
+            ON bot_messages (session_id, wa_message_id, direction);
+          END IF;
+        END $$;
+      `;
+      try {
+        await pool.query(ensureBotMessagesUniqueSql);
+      } catch (err) {
+        const pgCode = (err as { code?: string } | null)?.code;
+        if (pgCode === '23505') {
+          await pool.query(`
+            DELETE FROM bot_messages
+            WHERE id IN (
+              SELECT id FROM (
+                SELECT id,
+                       ROW_NUMBER() OVER (
+                         PARTITION BY session_id, wa_message_id, direction
+                         ORDER BY created_at ASC, id ASC
+                       ) AS rn
+                FROM bot_messages
+                WHERE wa_message_id IS NOT NULL
+              ) dups
+              WHERE dups.rn > 1
+            )
+          `);
+          await pool.query(ensureBotMessagesUniqueSql);
+        } else {
+          throw err;
+        }
+      }
 
       await pool.query(`
         CREATE TABLE IF NOT EXISTS subscriptions (

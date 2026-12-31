@@ -330,14 +330,57 @@ export default function AdminDashboard({
   async function handleTestAllKeys() {
     setBusyAi(true);
     setNotice('');
+    setError('');
     try {
-      const res = await apiFetch<{ tested?: number; active?: number }>('/api/admin/ai-pool/test-all', {
+      const res = await apiFetch<{
+        tested?: number;
+        active?: number;
+        testedCount?: number;
+        activeCount?: number;
+        exhaustedCount?: number;
+        invalidCount?: number;
+      }>('/api/admin/ai-pool/test-all', {
         method: 'POST',
       });
-      setNotice(`Tested ${res.tested ?? 0} key(s) — ${res.active ?? 0} active.`);
+      const tested = res.testedCount ?? res.tested ?? 0;
+      const active = res.activeCount ?? res.active ?? 0;
+      setNotice(`Tested ${tested} key(s) — ${active} active.`);
       await loadTabData('ai_pool');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Key quota check failed.');
+    } finally {
+      setBusyAi(false);
+    }
+  }
+
+  async function handleTestLiveReply() {
+    setBusyAi(true);
+    setNotice('');
+    setError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        reply?: string | null;
+        modelId?: string | null;
+        latencyMs?: number;
+        error?: string | null;
+        attempts?: Array<{ model: string; ok: boolean; latencyMs: number; error?: string }>;
+      }>('/api/admin/ai-pool/test-reply', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.ok && res.reply) {
+        setNotice(`Live AI OK (${res.modelId || 'free'} · ${res.latencyMs ?? 0}ms): "${res.reply.slice(0, 120)}"`);
+      } else {
+        const detail = (res.attempts || [])
+          .slice(0, 3)
+          .map((a) => `${a.model}: ${a.error || 'failed'}`)
+          .join(' | ');
+        setError(detail || res.error || 'Live AI test returned no reply.');
+      }
+      await loadTabData('ai_pool');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Live AI test failed.');
     } finally {
       setBusyAi(false);
     }
@@ -501,6 +544,29 @@ export default function AdminDashboard({
                 </p>
               </div>
             </div>
+
+            {overview.stats.activeKeys === 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 p-4">
+                <div className="flex items-start gap-3">
+                  <KeyRound className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+                  <div>
+                    <p className="text-sm font-semibold text-amber-100">
+                      AI replies paused — no active OpenRouter API key
+                    </p>
+                    <p className="mt-0.5 text-xs text-amber-200/80">
+                      Add one or more free OpenRouter API keys in AI Pool to turn on live text-only WhatsApp and Playground responses.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTab('ai_pool')}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 text-xs font-semibold text-[#161004] transition-colors hover:bg-amber-300"
+                >
+                  Open AI Pool
+                </button>
+              </div>
+            )}
 
             <section className="surface-card rounded-2xl p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 pb-3">
@@ -719,12 +785,20 @@ export default function AdminDashboard({
                     Locks the platform to verified $0 free text models so AI credits are never wasted.
                   </p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busyAi}
+                    onClick={() => void handleTestLiveReply()}
+                    className="min-h-[38px] rounded-xl border border-[#10B981]/45 bg-[#10B981]/10 px-3 text-xs font-semibold text-[#34D399] disabled:opacity-50"
+                  >
+                    Test Live Reply
+                  </button>
                   <button
                     type="button"
                     disabled={busyAi}
                     onClick={() => void handleTestAllKeys()}
-                    className="min-h-[38px] rounded-xl border border-white/15 bg-[#0D121A] px-3 text-xs font-semibold text-white"
+                    className="min-h-[38px] rounded-xl border border-white/15 bg-[#0D121A] px-3 text-xs font-semibold text-white disabled:opacity-50"
                   >
                     Recheck All Keys
                   </button>
@@ -732,7 +806,7 @@ export default function AdminDashboard({
                     type="button"
                     disabled={busyAi}
                     onClick={() => void handleSaveAiControl()}
-                    className="neon-glow-btn min-h-[38px] rounded-xl bg-[#10B981] px-4 text-xs font-semibold text-[#04120B]"
+                    className="neon-glow-btn min-h-[38px] rounded-xl bg-[#10B981] px-4 text-xs font-semibold text-[#04120B] disabled:opacity-50"
                   >
                     Save AI Policy
                   </button>

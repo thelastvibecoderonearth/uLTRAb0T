@@ -48,13 +48,56 @@ import {
   selectRankedCandidatesForTask,
 } from './ai-selector.js';
 import {
+  buildOpenRouterChatBody,
   buildResponseCacheKey,
   classifyPromptComplexity,
   estimateMessagesTokens,
   estimateTextTokens,
   executeOpenRouterGateway,
+  isUnsupportedStructuredParamError,
+  parseStructuredJson,
+  type OpenRouterJsonSchemaFormat,
 } from './openrouter-gateway.js';
 import { retrieveRelevantKnowledge } from './knowledge-rag.js';
+
+const CONTACT_MEMORY_JSON_SCHEMA: OpenRouterJsonSchemaFormat = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'contact_memory_emotion',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        displayName: { type: ['string', 'null'], description: 'Name stated by contact, or null' },
+        likes: { type: 'array', items: { type: 'string' }, description: '0-3 concise likes' },
+        dislikes: { type: 'array', items: { type: 'string' }, description: '0-3 concise dislikes' },
+        facts: { type: 'array', items: { type: 'string' }, description: '0-3 concise facts expressed' },
+        personalityNotes: { type: ['string', 'null'], description: 'Brief personality note or null' },
+        relationshipVibe: { type: ['string', 'null'], description: 'Brief relationship vibe or null' },
+        dayMood: {
+          type: 'string',
+          enum: ['great', 'good', 'neutral', 'stressed', 'rough', 'masked_pain'],
+        },
+        emotionalState: { type: 'string', description: 'Short emotional state summary' },
+        maskedPain: { type: 'boolean', description: 'True if hiding pain behind humor/emojis' },
+        maskedNote: { type: ['string', 'null'], description: 'Explanation if maskedPain is true, else null' },
+      },
+      required: [
+        'displayName',
+        'likes',
+        'dislikes',
+        'facts',
+        'personalityNotes',
+        'relationshipVibe',
+        'dayMood',
+        'emotionalState',
+        'maskedPain',
+        'maskedNote',
+      ],
+      additionalProperties: false,
+    },
+  },
+};
 
 let workerRoundRobin = 0;
 
@@ -2197,38 +2240,64 @@ async function learnContactInsightsAsync(
         const url = normalizedBase.endsWith('/chat/completions')
           ? normalizedBase
           : `${normalizedBase}/chat/completions`;
-        const extractPrompt = `Analyze this single WhatsApp message for persistent contact memory & nuanced human emotion (detect masked pain if they use smiley/laughing emojis while hurting or brushing off pain). Return ONLY strict JSON with keys:
-{"displayName": string|null, "likes": string[], "dislikes": string[], "facts": string[], "personalityNotes": string|null, "relationshipVibe": string|null, "dayMood": "great"|"good"|"neutral"|"stressed"|"rough"|"masked_pain", "emotionalState": string, "maskedPain": boolean, "maskedNote": string|null}
-Keep arrays concise (0-3 short items). Only include clear facts/preferences actually expressed.`;
+        const extractPrompt = `Analyze this single WhatsApp message for persistent contact memory & nuanced human emotion (detect masked pain if they use smiley/laughing emojis while hurting or brushing off pain). Keep arrays concise (0-3 short items). Only include clear facts/preferences actually expressed.`;
 
-        const learnModels =
-          params.provider.provider_type === 'openrouter'
-            ? orderModelsWithCooldownAwareness(
-                apiKey,
-                buildOpenRouterModelsToTry(params.provider.default_model, params.provider.default_model, 'text', apiKey),
-                'text'
-              ).slice(0, 4)
-            : [params.provider.default_model];
+        const isOpenRouterMem = params.provider.provider_type === 'openrouter';
+        const learnModels = isOpenRouterMem
+          ? orderModelsWithCooldownAwareness(
+              apiKey,
+              buildOpenRouterModelsToTry(params.provider.default_model, params.provider.default_model, 'text', apiKey),
+              'text'
+            ).slice(0, 4)
+          : [params.provider.default_model];
 
         let res: Response | null = null;
         for (const learnModel of learnModels) {
-          const attempt = await fetch(url, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify({
-              model: learnModel,
-              messages: [
-                { role: 'system', content: extractPrompt },
-                { role: 'user', content: params.userText.slice(0, 1200) },
-              ],
-              max_tokens: 220,
-              temperature: 0.2,
-            }),
-            signal: AbortSignal.timeout(9_000),
-          }).catch(() => null);
+          const sendMemAttempt = (useStructured: boolean) =>
+            fetch(url, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+              },
+              body: JSON.stringify(
+                buildOpenRouterChatBody({
+                  model: learnModel,
+                  messages: [
+                    { role: 'system', content: extractPrompt },
+                    { role: 'user', content: params.userText.slice(0, 1200) },
+                  ],
+                  maxTokens: 220,
+                  temperature: 0.2,
+                  responseFormat: CONTACT_MEMORY_JSON_SCHEMA,
+                  requireParameters: isOpenRouterMem,
+                  responseHealing: isOpenRouterMem,
+                  useStructured,
+                })
+              ),
+              signal: AbortSignal.timeout(9_000),
+            }).catch(() => null);
+
+          let attempt = await sendMemAttempt(true);
+          if (attempt && !attempt.ok) {
+            const firstErrTxt = await attempt.text().catch(() => '');
+            if (isUnsupportedStructuredParamError(attempt.status, firstErrTxt)) {
+              attempt = await sendMemAttempt(false);
+            } else {
+              if (isCreditOrQuotaError(attempt.status, firstErrTxt)) {
+                if (!isFreeOpenRouterModel(learnModel) && isOpenRouterMem) {
+                  markKeyFreeTierOnly(apiKey, 'credit_limit');
+                }
+                markModelCooldown(apiKey, learnModel, 20 * 60_000, 'credit_limit');
+              } else if (attempt.status === 429) {
+                markModelCooldown(apiKey, learnModel, 45_000, 'rate_limit');
+              } else if (attempt.status === 404) {
+                markModelCooldown(apiKey, learnModel, 60 * 60_000, 'model_not_found');
+              }
+              if (isAuthKeyError(attempt.status, firstErrTxt)) break;
+              continue;
+            }
+          }
           if (attempt?.ok) {
             res = attempt;
             markModelHealthy(apiKey, 'text', learnModel, 1000);
@@ -2237,7 +2306,7 @@ Keep arrays concise (0-3 short items). Only include clear facts/preferences actu
           if (attempt) {
             const errTxt = await attempt.text().catch(() => '');
             if (isCreditOrQuotaError(attempt.status, errTxt)) {
-              if (!isFreeOpenRouterModel(learnModel) && params.provider.provider_type === 'openrouter') {
+              if (!isFreeOpenRouterModel(learnModel) && isOpenRouterMem) {
                 markKeyFreeTierOnly(apiKey, 'credit_limit');
               }
               markModelCooldown(apiKey, learnModel, 20 * 60_000, 'credit_limit');
@@ -2252,9 +2321,8 @@ Keep arrays concise (0-3 short items). Only include clear facts/preferences actu
         if (res?.ok) {
           const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
           const rawOut = json.choices?.[0]?.message?.content?.trim() || '';
-          const jsonBlock = rawOut.match(/\{[\s\S]*\}/)?.[0];
-          if (jsonBlock) {
-            const parsed = JSON.parse(jsonBlock) as Record<string, unknown>;
+          const parsed = parseStructuredJson<Record<string, unknown>>(rawOut);
+          if (parsed) {
             if (typeof parsed.displayName === 'string') llmDisplayName = parsed.displayName;
             if (Array.isArray(parsed.likes)) llmLikes = parsed.likes.map(String);
             if (Array.isArray(parsed.dislikes)) llmDislikes = parsed.dislikes.map(String);
@@ -3333,7 +3401,7 @@ export async function generateClientAiReply(
       explicitTask: detectedTask,
       complexity: finalComplexity,
       maxTokens: tunedMaxTokens,
-      timeoutMs: 14_000,
+      timeoutMs: 20_000,
       preferredModelId: gwPreferredModel,
       cacheKey: faqCacheKey,
       cacheScope: 'faq_doc',
