@@ -12,6 +12,10 @@ import {
   sanitizeShortText,
 } from './behavior-store.js';
 import {
+  deleteAccountMemories,
+  retrieveRelevantAccountMemories,
+} from './account-memory.js';
+import {
   checkWhatsAppNumberStatus,
   computeShipCompatibility,
   createStickerReply,
@@ -340,40 +344,45 @@ function renderHeroHeader(ctx: MenuRenderContext, title = 'MENU'): string {
 }
 
 const CATEGORY_DISPLAY_META: Record<number, { emoji: string; label: string }> = {
-  1: { emoji: '👑', label: 'OWNER' },
-  2: { emoji: '🧠', label: 'ARTIFICIAL INTELLIGENCE' },
-  3: { emoji: '📡', label: 'STATUS & REACTIONS' },
-  4: { emoji: '🛡️', label: 'ADMINISTRATION' },
-  5: { emoji: '⚙️', label: 'AUTOMATION' },
-  6: { emoji: '🎬', label: 'MEDIA & STUDIO' },
-  7: { emoji: '🗓️', label: 'SCHEDULING' },
-  8: { emoji: '🌐', label: 'GENERAL' },
-  9: { emoji: '🧰', label: 'UTILITIES' },
-  10: { emoji: '🎮', label: 'ENTERTAINMENT' },
+  1: { emoji: '🟢', label: 'OWNER' },
+  2: { emoji: '🟢', label: 'ARTIFICIAL INTELLIGENCE' },
+  3: { emoji: '🟢', label: 'SYSTEM STATUS' },
+  4: { emoji: '🟢', label: 'ADMINISTRATION' },
+  5: { emoji: '🟢', label: 'AUTOMATION' },
+  6: { emoji: '🟢', label: 'MEDIA CENTRE' },
+  7: { emoji: '🟢', label: 'SCHEDULING' },
+  8: { emoji: '🟢', label: 'GENERAL' },
+  9: { emoji: '🟢', label: 'UTILITIES & TOOLS' },
+  10: { emoji: '🟢', label: 'ENTERTAINMENT' },
 };
 
 function renderDecoratedBanner(ctx: MenuRenderContext, titleOverride?: string): string {
-  const brand = (titleOverride || (ctx.botName === 'ULTIMATE BOT' ? 'ULTIMATE RESPONDER' : ctx.botName))
-    .toUpperCase()
-    .slice(0, 22);
+  const brand = titleOverride
+    ? titleOverride.toUpperCase().slice(0, 22)
+    : 'ULTIMATE TECH ©';
+  const sub = titleOverride ? 'ULTIMATEBOT · TUGI-RESPONDER' : '[ SYSTEM INITIALIZED ]';
   return [
-    `╭━━━〔 ⚡ ${toMathBold(brand)} 〕━━━╮`,
-    `┃       ${toMathBold('ULTIMATE TECH')} ©`,
-    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+    `╭━━━━━━━━━━━━━━━━━━━━━━━━╮`,
+    `┃  🟢 ${toMathBold(brand)}`,
+    `┃  ${sub}`,
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━╯`,
   ].join('\n');
 }
 
 function renderDecoratedFooter(ctx: MenuRenderContext, tagline = 'YOUR WHATSAPP. YOUR COMMAND CENTRE.'): string {
   return [
-    `╭━━〔 🔗 CONNECT WITH US 〕━━╮`,
-    `┃ 🌍 *BOT DASHBOARD*`,
+    `╭━━〔 🌐 CONNECTIVITY 〕━━╮`,
+    `┃ 🟢 DASHBOARD ACCESS`,
     `┃ ${ctx.appUrl}`,
     `┃`,
-    `┃ ⚡ Powered by *Ultimate Tech ©*`,
-    `┃ 🚀 Built for smarter conversations.`,
-    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
-    '',
-    `    *${tagline}*`,
+    `┃ 🟢 All systems ready.`,
+    `┃ 🟢 Awaiting command...`,
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+    `  ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄`,
+    `  █ ACCESS GRANTED █`,
+    `  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀`,
+    `*${tagline}*`,
+    `💚 *POWERED BY ULTIMATE TECH ©*`,
   ].join('\n');
 }
 
@@ -384,7 +393,7 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
   if (ctx.menuStyle === 1) {
     const header = renderHeroHeader(ctx, 'MENU');
     const lines = MENU_CATEGORIES.map(
-      (c) => `${c.id}. *${c.title}* (${c.commands.length}) — *${p}${c.aliases[0]}* — ${c.description}`
+      (c) => `🟢 ${c.id}. *${c.title}* (${c.commands.length}) — *${p}${c.aliases[0]}* — ${c.description}`
     );
     return [
       header,
@@ -399,49 +408,46 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
   if (ctx.menuStyle === 3) {
     const pad = (n: number) => String(n).padStart(2, '0');
     const greetingName = ctx.pushName ? ctx.pushName.toUpperCase() : 'FRIEND';
-    const modeLabel = ctx.botMode === 'private' ? 'Private 🔒' : 'Public';
+    const modeLabel = ctx.botMode === 'private' ? 'PRIVATE 🔴' : 'PUBLIC 🟢';
     const categoryBlocks = MENU_CATEGORIES.map((c) => {
-      const meta = CATEGORY_DISPLAY_META[c.id] || { emoji: '▸', label: c.title };
-      return `┃\n┃ ${meta.emoji} *${pad(c.id)}. ${meta.label}*\n┃ └ \`${p}${c.aliases[0]}\``;
+      const meta = CATEGORY_DISPLAY_META[c.id] || { emoji: '🟢', label: c.title };
+      return `┃ ${meta.emoji} ${pad(c.id)} ▸ *${meta.label}*\n┃    └ \`${p}${c.aliases[0]}\``;
     });
 
     return [
       renderDecoratedBanner(ctx),
-      '',
-      `👋 *HELLO, ${greetingName}!*`,
-      `_Your personal WhatsApp AI command centre._`,
-      '',
-      `╭━━〔 🤖 BOT INFORMATION 〕━━╮`,
-      `┃ ⚡ *Version:* ${WORKER_VERSION}`,
-      `┃ 🌍 *Mode:* ${modeLabel}`,
-      `┃ 🔹 *Prefix:* ${p}`,
-      `┃ 📚 *Commands:* ${TOTAL_REAL_COMMANDS}`,
-      `┃ ⏱️ *Uptime:* ${formatBotUptime(ctx.uptimeSec)} · *Ping:* ${ctx.latencyMs}ms`,
-      `┃ 🟢 *Status:* Online`,
-      `┃ 👑 *Owner:* ${ctx.ownerName}`,
-      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
-      '',
-      `╭━━〔 📂 COMMAND CENTRE 〕━━╮`,
+      `   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄`,
+      `   █ ULTIMATE OS █`,
+      `   █ ░▒▓ BOT ▓▒░ █`,
+      `   █ SYSTEM: ON  █`,
+      `   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀`,
+      `╭━━〔 💚 WELCOME 〕━━╮`,
+      `┃ 👋 Hello, *${greetingName}*!`,
+      `┃ Personal WhatsApp command centre.`,
+      `┃ 🟢 Connection established.`,
+      `┃ 🟢 Tugi-Responder initialized.`,
+      `┃ 🟢 Systems operational.`,
+      `╰━━━━━━━━━━━━━━━━━━╯`,
+      `╭━━〔 💻 SYSTEM INFO 〕━━╮`,
+      `┃ 🟢 Platform  : ULTIMATEBOT`,
+      `┃ 🟢 Assistant : Tugi-Responder`,
+      `┃ 🟢 Version   : v${WORKER_VERSION}`,
+      `┃ 🟢 Mode      : ${modeLabel}`,
+      `┃ 🟢 Prefix    : [ ${p} ]`,
+      `┃ 🟢 Commands  : ${TOTAL_REAL_COMMANDS}`,
+      `┃ 🟢 Status    : ONLINE (${ctx.latencyMs}ms)`,
+      `┃ 🟢 Owner     : ${ctx.ownerName}`,
+      `╰━━━━━━━━━━━━━━━━━━━━━━╯`,
+      `╭━━〔 📂 COMMAND TERMINAL 〕━━╮`,
       ...categoryBlocks,
       `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
-      '',
-      `╭━━〔 ⚡ QUICK COMMANDS 〕━━╮`,
-      `┃ ▸ \`${p}allmenu\``,
-      `┃   View every available command`,
-      `┃`,
-      `┃ ▸ \`${p}pair 2547XXXXXXXX\``,
-      `┃   Generate WhatsApp pairing code`,
-      `┃`,
-      `┃ ▸ \`${p}mode public\``,
-      `┃   Switch bot access mode`,
-      `┃`,
-      `┃ ▸ \`${p}setmenu 1|2|3\``,
-      `┃   Change menu appearance`,
-      `┃`,
-      `┃ ▸ *Reply with 1–${MENU_CATEGORIES.length}*`,
-      `┃   Open any command category`,
+      `╭━━〔 ⚡ QUICK EXECUTION 〕━━╮`,
+      `┃ 🟢 \`${p}allmenu\` — All ${TOTAL_REAL_COMMANDS} commands`,
+      `┃ 🟢 \`${p}pair 2547XXXXXXXX\` — Pairing code`,
+      `┃ 🟢 \`${p}mode public\` — Access mode`,
+      `┃ 🟢 \`${p}setmenu 1|2|3\` — Switch layout`,
+      `┃ 🟢 REPLY 1–${MENU_CATEGORIES.length} — Open category`,
       `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
-      '',
       renderDecoratedFooter(ctx),
     ].join('\n');
   }
@@ -451,7 +457,7 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
     `╭━━⟦ \`${toMathBold('CATEGORIES')}\` ⟧`,
     '> ╭━',
     ...MENU_CATEGORIES.map(
-      (c) => `> ├⊷ *${c.id}.* ${toMathBold(c.title)} [${c.commands.length}] → ${p}${c.aliases[0]}`
+      (c) => `> ├⊷ 🟢 *${c.id}.* ${toMathBold(c.title)} [${c.commands.length}] → ${p}${c.aliases[0]}`
     ),
     '> ╰━',
     '╰━━',
@@ -460,11 +466,11 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
   const quickTips = [
     `╭━━⟦ \`${toMathBold('QUICK-ACCESS')}\` ⟧`,
     '> ╭━',
-    `> ├⊷ Reply *1-${MENU_CATEGORIES.length}* to open any folder`,
-    `> ├⊷ *${p}allmenu* — Show all ${TOTAL_REAL_COMMANDS} commands`,
-    `> ├⊷ *${p}mode public|private* — Access mode`,
-    `> ├⊷ *${p}pair <phone>* — Link WhatsApp code`,
-    `> ├⊷ *${p}setmenu 1|2|3* — Switch menu layout`,
+    `> ├⊷ 🟢 Reply *1-${MENU_CATEGORIES.length}* to open any folder`,
+    `> ├⊷ 🟢 *${p}allmenu* — Show all ${TOTAL_REAL_COMMANDS} commands`,
+    `> ├⊷ 🟢 *${p}mode public|private* — Access mode`,
+    `> ├⊷ 🟢 *${p}pair <phone>* — Link WhatsApp code`,
+    `> ├⊷ 🟢 *${p}setmenu 1|2|3* — Switch menu layout`,
     '> ╰━',
     '╰━━',
   ].join('\n');
@@ -485,7 +491,7 @@ export function renderCategoryMenu(
 
   if (ctx.menuStyle === 1) {
     return [
-      `*${cat.id}. ${cat.title} MENU (${cat.commands.length})*`,
+      `🟢 *${cat.id}. ${cat.title} MENU (${cat.commands.length})*`,
       `_${cat.description}_`,
       '',
       ...detailedLines,
@@ -496,21 +502,17 @@ export function renderCategoryMenu(
 
   if (ctx.menuStyle === 3) {
     const pad = String(cat.id).padStart(2, '0');
-    const meta = CATEGORY_DISPLAY_META[cat.id] || { emoji: '▸', label: cat.title };
-    const cmdLines = cat.commands.map((cmd) => `┃ ▸ \`${p}${cmd}\``);
+    const meta = CATEGORY_DISPLAY_META[cat.id] || { emoji: '🟢', label: cat.title };
+    const cmdLines = cat.commands.map((cmd) => `┃ 🟢 \`${p}${cmd}\``);
     return [
       renderDecoratedBanner(ctx, `${pad}. ${meta.label}`),
-      '',
       `╭━━〔 ${meta.emoji} ${meta.label} (${cat.commands.length}) 〕━━╮`,
       `┃ _${cat.description}_`,
-      `┃`,
       ...cmdLines,
       `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
-      '',
       `╭━━〔 📖 USAGE GUIDE 〕━━╮`,
-      ...detailedLines.slice(0, 14).map((line) => `┃ ▸ ${line}`),
+      ...detailedLines.slice(0, 14).map((line) => `┃ 🟢 ${line}`),
       `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
-      '',
       renderDecoratedFooter(ctx, `REPLY 0 FOR MAIN MENU · ${p}ALLMENU FOR ALL ${TOTAL_REAL_COMMANDS} COMMANDS`),
     ].join('\n');
   }
@@ -553,13 +555,13 @@ export function renderAllMenu(prefixOrCtx?: string | Partial<MenuRenderContext>)
 
   if (ctx.menuStyle === 1) {
     const header = renderHeroHeader(ctx, 'ALL MENU');
-    const blocks = MENU_CATEGORIES.map((c) => `*${c.id}. ${c.title}:* ${c.commands.map((cmd) => `${ctx.prefix}${cmd}`).join(', ')}`);
+    const blocks = MENU_CATEGORIES.map((c) => `🟢 *${c.id}. ${c.title}:* ${c.commands.map((cmd) => `${ctx.prefix}${cmd}`).join(', ')}`);
     return [header, '', ...blocks, '', `_${ctx.appUrl}_`].join('\n');
   }
 
   if (ctx.menuStyle === 3) {
     const sections = MENU_CATEGORIES.map((c) => {
-      const meta = CATEGORY_DISPLAY_META[c.id] || { emoji: '▸', label: c.title };
+      const meta = CATEGORY_DISPLAY_META[c.id] || { emoji: '🟢', label: c.title };
       const cmdLine = c.commands.map((cmd) => `${ctx.prefix}${cmd}`).join(' · ');
       return [
         `╭━━〔 ${meta.emoji} ${String(c.id).padStart(2, '0')}. ${meta.label} (${c.commands.length}) 〕━━╮`,
@@ -569,9 +571,7 @@ export function renderAllMenu(prefixOrCtx?: string | Partial<MenuRenderContext>)
     });
     return [
       renderDecoratedBanner(ctx, 'ALL COMMANDS'),
-      '',
       ...sections,
-      '',
       renderDecoratedFooter(ctx, `REPLY 1–${MENU_CATEGORIES.length} FOR GUIDE · ${ctx.prefix}SETMENU 1|2|3`),
     ].join('\n');
   }
@@ -840,7 +840,7 @@ export async function routePlatformCommand(
   // ── 1. Navigation & Menu Commands ──
   if (command === 'menu' || command === 'help' || command === 'listmenu') {
     if (!globalFlags.interactiveMenuEnabled) {
-      return { handled: true, reply: 'Interactive menu is currently disabled by administrator.' };
+      return { handled: true, reply: '🔴 Interactive menu is currently disabled by administrator.' };
     }
     const argLower = argsText.toLowerCase();
     if (argLower === 'all' || argLower === 'full') {
@@ -864,7 +864,7 @@ export async function routePlatformCommand(
 
   if (command === 'allmenu' || command === 'fullmenu') {
     if (!globalFlags.interactiveMenuEnabled) {
-      return { handled: true, reply: 'Interactive menu is currently disabled by administrator.' };
+      return { handled: true, reply: '🔴 Interactive menu is currently disabled by administrator.' };
     }
     return { handled: true, reply: renderAllMenu(ctx) };
   }
@@ -872,7 +872,7 @@ export async function routePlatformCommand(
   const subCat = MENU_CATEGORIES.find((c) => c.aliases.includes(command));
   if (subCat) {
     if (!globalFlags.interactiveMenuEnabled) {
-      return { handled: true, reply: 'Interactive menu is currently disabled by administrator.' };
+      return { handled: true, reply: '🔴 Interactive menu is currently disabled by administrator.' };
     }
     activeMenus.set(key, { category: subCat.id, expiresAt: Date.now() + MENU_TTL_MS });
     return { handled: true, reply: renderCategoryMenu(subCat.id, ctx) };
@@ -1023,7 +1023,7 @@ export async function routePlatformCommand(
   // ── 3. Owner Configuration & Control Commands ──
   if (command === 'mode' || command === 'botmode') {
     if (!params.isOwner) {
-      return { handled: true, reply: 'Only the bot owner can switch bot mode.' };
+      return { handled: true, reply: '🔴 Restricted: only the bot owner can switch bot mode.' };
     }
     const modeArg = argsText.toLowerCase();
     if (modeArg !== 'public' && modeArg !== 'private') {
@@ -1058,13 +1058,13 @@ export async function routePlatformCommand(
 
   if (command === 'setmenu' || command === 'setmenustyle' || command === 'menustyle') {
     if (!params.isOwner) {
-      return { handled: true, reply: 'Only the bot owner can change the menu style.' };
+      return { handled: true, reply: '🔴 Restricted: only the bot owner can change the menu style.' };
     }
     const num = Number(argsText.trim());
     if (num !== 1 && num !== 2 && num !== 3) {
       return {
         handled: true,
-        reply: `Current menu style: *${settings.menuStyle}*.\nUsage: *${p}setmenu 1* (compact), *${p}setmenu 2* (boxed), or *${p}setmenu 3* (cyber HUD).`,
+        reply: `🟢 Current menu style: *${settings.menuStyle}*.\nUsage: *${p}setmenu 1* (compact), *${p}setmenu 2* (boxed), or *${p}setmenu 3* (Tugi-Responder).`,
       };
     }
     await updateUserBotSettings(pool, params.userId, { menuStyle: num });
@@ -1223,7 +1223,7 @@ export async function routePlatformCommand(
 
   if (command === 'pair') {
     if (!params.isOwner) {
-      return { handled: true, reply: 'Only the bot owner can link a WhatsApp session.' };
+      return { handled: true, reply: '🔴 Restricted: only the bot owner can link a WhatsApp session.' };
     }
     const cleanPhone = argsText.replace(/[^\d+]/g, '');
     if (cleanPhone.replace(/\D/g, '').length < 8) {
@@ -1241,7 +1241,7 @@ export async function routePlatformCommand(
       };
     }
     if (!params.onPairPhone) {
-      return { handled: true, reply: `WhatsApp pairing is available in the web dashboard: ${appUrl}` };
+      return { handled: true, reply: `🔴 WhatsApp pairing is available in the web dashboard: ${appUrl}` };
     }
     const pairResult = await params.onPairPhone(cleanPhone);
     if (!pairResult.ok) {
@@ -1251,7 +1251,7 @@ export async function routePlatformCommand(
           botName,
           title: 'PAIR',
           rows: [
-            ['Status', '❌ Could Not Generate Code'],
+            ['Status', '🔴 Could Not Generate Code'],
             ['Reason', pairResult.error || 'Pairing unavailable right now'],
           ],
           appUrl,
@@ -1264,7 +1264,7 @@ export async function routePlatformCommand(
         botName,
         title: 'PAIR',
         rows: [
-          ['Status', '✅ Pairing Code Ready'],
+          ['Status', '🟢 Pairing Code Ready'],
           ['Target', `+${pairResult.phone || cleanPhone.replace(/\D/g, '')}`],
           ...(pairResult.targetName ? ([['Account', pairResult.targetName]] as Array<[string, string]>) : []),
           ['Code', `\`${pairResult.code}\``],
@@ -1797,18 +1797,24 @@ export async function routePlatformCommand(
   // ── 8. AI Memory & Persona Inspection ──
   if (command === 'memory') {
     if (!globalFlags.memoryAndEmotionEnabled) {
-      return { handled: true, reply: 'Contact memory & emotion profiling is currently disabled by administrator.' };
+      return { handled: true, reply: '🔴 Contact memory & emotion profiling is currently disabled by administrator.' };
     }
-    const prof = await getContactProfile(pool, params.userId, params.chatJid);
-    if (!prof) return { handled: true, reply: 'No memory notes stored for this chat yet.' };
+    const [prof, isolated] = await Promise.all([
+      getContactProfile(pool, params.userId, params.chatJid),
+      retrieveRelevantAccountMemories(pool, { userId: params.userId, remoteJid: params.chatJid, query: '', limit: 8 }),
+    ]);
+    if (!prof && isolated.length === 0) {
+      return { handled: true, reply: '🟢 No memory notes stored for this chat yet.' };
+    }
     return {
       handled: true,
       reply: [
-        '*Chat Memory*',
-        `• Mood: ${prof.dayMood} (${prof.moodConfidence}%)`,
-        prof.emotionalState ? `• Emotional read: ${prof.emotionalState}` : null,
-        prof.likes.length ? `• Likes: ${prof.likes.join(', ')}` : null,
-        prof.facts.length ? `• Notes: ${prof.facts.slice(0, 6).join(' · ')}` : null,
+        '🟢 *Isolated Account Memory*',
+        prof ? `• Mood: ${prof.dayMood} (${prof.moodConfidence}%)` : null,
+        prof?.emotionalState ? `• Emotional read: ${prof.emotionalState}` : null,
+        prof?.likes.length ? `• Likes: ${prof.likes.join(', ')}` : null,
+        prof?.facts.length ? `• Notes: ${prof.facts.slice(0, 6).join(' · ')}` : null,
+        ...isolated.slice(0, 6).map((m) => `• [${m.category.replace(/_/g, ' ')}] ${m.content}`),
       ]
         .filter(Boolean)
         .join('\n'),
@@ -1817,10 +1823,16 @@ export async function routePlatformCommand(
 
   if (command === 'forget') {
     if (!globalFlags.memoryAndEmotionEnabled) {
-      return { handled: true, reply: 'Contact memory & emotion profiling is currently disabled by administrator.' };
+      return { handled: true, reply: '🔴 Contact memory & emotion profiling is currently disabled by administrator.' };
     }
-    await clearContactMemoryByJid(pool, params.userId, params.chatJid);
-    return { handled: true, reply: '🧹 Cleared remembered personality notes for this chat.' };
+    const [, removed] = await Promise.all([
+      clearContactMemoryByJid(pool, params.userId, params.chatJid),
+      deleteAccountMemories(pool, { userId: params.userId, remoteJid: params.chatJid }),
+    ]);
+    return {
+      handled: true,
+      reply: `🟢 Cleared remembered notes for this chat (${removed} isolated memory item(s) deleted).`,
+    };
   }
 
   if (command === 'vibe' || command === 'persona') {

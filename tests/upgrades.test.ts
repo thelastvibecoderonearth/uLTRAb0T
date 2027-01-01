@@ -18,15 +18,28 @@ import {
 } from '../src/lib/embedHtml.js';
 import { rotatePrimaryModelPool } from '../server/whatsapp/ai-selector.js';
 import { resolveOptimalMaxTokens } from '../server/whatsapp/openrouter-gateway.js';
+import {
+  matchLipwaTransaction,
+  normalizeMpesaPhone,
+} from '../server/whatsapp/lipwa-service.js';
+import {
+  evaluateAiPaceGuard,
+  isBareCloserAck,
+  isExplicitStopText,
+  isResumeText,
+  resetAiPaceGuardForTests,
+} from '../server/whatsapp/ai-pace-guard.js';
+import { DIRECT_PROVIDER_PRESETS } from '../server/whatsapp/direct-providers.js';
 
 test('WhatsApp decorated Ultimate Responder menu style 3 renders rounded layout with dynamic pushName and keeps styles 1 & 2 working', () => {
   const main = renderMainMenu({ prefix: '.', menuStyle: 3, ownerName: 'khamic inc', pushName: 'Alex' });
-  assert.match(main, /╭━━━〔 ⚡/);
-  assert.match(main, /HELLO, ALEX!/);
-  assert.match(main, /BOT INFORMATION/);
-  assert.match(main, /COMMAND CENTRE/);
-  assert.match(main, /QUICK COMMANDS/);
-  assert.match(main, /CONNECT WITH US/);
+  assert.match(main, /ULTIMATE OS/);
+  assert.match(main, /Hello,\s*\*?Alex\*?!/i);
+  assert.match(main, /SYSTEM INFO/);
+  assert.match(main, /COMMAND TERMINAL/);
+  assert.match(main, /QUICK EXECUTION/);
+  assert.match(main, /CONNECTIVITY/);
+  assert.match(main, /ACCESS GRANTED/);
   assert.match(main, /https:\/\/ultrab0t-production\.up\.railway\.app/);
   assert.match(main, /YOUR WHATSAPP\. YOUR COMMAND CENTRE\./);
 
@@ -37,7 +50,7 @@ test('WhatsApp decorated Ultimate Responder menu style 3 renders rounded layout 
 
   const all = renderAllMenu({ prefix: '.', menuStyle: 3 });
   assert.match(all, /ALL COMMANDS|OWNER/);
-  assert.match(all, /CONNECT WITH US/);
+  assert.match(all, /CONNECTIVITY/);
 
   const compact = renderMainMenu({ prefix: '.', menuStyle: 1 });
   const boxed = renderMainMenu({ prefix: '.', menuStyle: 2 });
@@ -170,3 +183,128 @@ test('resolveOptimalMaxTokens trims token budgets on simple tasks to minimize AI
   assert.equal(resolveOptimalMaxTokens('simple_greeting', 360, 500), 120);
   assert.equal(resolveOptimalMaxTokens('coding_technical', 360, 200), 200);
 });
+
+test('Lipwa phone normalization and transaction matching verify fresh push id, phone, amount, and Credit type', () => {
+  assert.equal(normalizeMpesaPhone('0706359366'), '254706359366');
+  assert.equal(normalizeMpesaPhone('+254 706 359 366'), '254706359366');
+  assert.equal(normalizeMpesaPhone('712345678'), '254712345678');
+
+  const startedAtMs = Date.parse('2027-01-01T10:00:00.000Z');
+  const pushId = 'ws_CO_0101202710000123456';
+  const goodTx = {
+    payment_date: '2027-01-01T10:00:25.000Z',
+    phone: '254706359366',
+    amount: 500,
+    transaction_type: 'Credit',
+    reference: 'STK-0101202710000123456-OK',
+    receipt_number: 'UA12BC34DE',
+  };
+  assert.equal(
+    matchLipwaTransaction(goodTx, { phone: '0706359366', amount: 500, pushId, startedAtMs }),
+    true
+  );
+  // Stale transaction rejected
+  assert.equal(
+    matchLipwaTransaction(
+      { ...goodTx, payment_date: '2027-01-01T09:58:00.000Z' },
+      { phone: '0706359366', amount: 500, pushId, startedAtMs }
+    ),
+    false
+  );
+  // Wrong reference rejected
+  assert.equal(
+    matchLipwaTransaction(
+      { ...goodTx, reference: 'OTHER_REF_999' },
+      { phone: '0706359366', amount: 500, pushId, startedAtMs }
+    ),
+    false
+  );
+  // Wrong amount and Debit type rejected
+  assert.equal(
+    matchLipwaTransaction(
+      { ...goodTx, amount: 100 },
+      { phone: '0706359366', amount: 500, pushId, startedAtMs }
+    ),
+    false
+  );
+  assert.equal(
+    matchLipwaTransaction(
+      { ...goodTx, transaction_type: 'Debit' },
+      { phone: '0706359366', amount: 500, pushId, startedAtMs }
+    ),
+    false
+  );
+});
+
+test('AI pace guard enforces cooldown, duplicate burst throttling, natural closers, explicit stop/resume, and loop breaker', () => {
+  resetAiPaceGuardForTests();
+  const baseCfg = {
+    enabled: true,
+    minCooldownMs: 3_000,
+    maxRepliesPerMinute: 3,
+    maxRepliesPerHour: 10,
+    maxConsecutiveReplies: 4,
+    pauseMinutes: 10,
+    duplicateWindowMs: 30_000,
+    stopOnClosers: true,
+  };
+
+  assert.equal(isExplicitStopText('stop texting me please'), true);
+  assert.equal(isExplicitStopText('acha kunisms'), true);
+  assert.equal(isResumeText('resume'), true);
+  assert.equal(isBareCloserAck('sawa'), true);
+  assert.equal(isBareCloserAck('👍'), true);
+  assert.equal(isBareCloserAck('okay?'), false);
+
+  const chat = 'sess1::254700000001@s.whatsapp.net';
+  // 1st message allowed
+  assert.equal(evaluateAiPaceGuard({ chatKey: chat, text: 'Hello there', config: baseCfg, nowMs: 1_000 }).allow, true);
+  // Immediate reply blocked by cooldown
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat, text: 'Another question', config: baseCfg, nowMs: 2_000 }).reason,
+    'min_cooldown_active'
+  );
+  // Duplicate burst throttled
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat, text: 'Hello there', config: baseCfg, nowMs: 5_000 }).reason,
+    'duplicate_message_throttled'
+  );
+  // Natural closer right after reply stays silent
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat, text: 'thanks', config: baseCfg, nowMs: 6_000 }).reason,
+    'natural_conversation_closer'
+  );
+  // Per-minute limit triggers after 3 replies in 60s
+  assert.equal(evaluateAiPaceGuard({ chatKey: chat, text: 'msg 2', config: baseCfg, nowMs: 10_000 }).allow, true);
+  assert.equal(evaluateAiPaceGuard({ chatKey: chat, text: 'msg 3', config: baseCfg, nowMs: 20_000 }).allow, true);
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat, text: 'msg 4', config: baseCfg, nowMs: 30_000 }).reason,
+    'rate_limit_per_minute'
+  );
+  // Loop breaker triggers after maxConsecutiveReplies within 10m
+  assert.equal(evaluateAiPaceGuard({ chatKey: chat, text: 'msg 5', config: baseCfg, nowMs: 80_000 }).allow, true);
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat, text: 'msg 6', config: baseCfg, nowMs: 90_000 }).reason,
+    'loop_breaker_triggered'
+  );
+
+  // Explicit stop mutes chat until user explicitly says resume
+  const chat2 = 'sess1::254700000002@s.whatsapp.net';
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat2, text: 'stop replying', config: baseCfg, nowMs: 1_000 }).reason,
+    'explicit_stop_request'
+  );
+  assert.equal(
+    evaluateAiPaceGuard({ chatKey: chat2, text: 'hey are you there', config: baseCfg, nowMs: 5_000 }).reason,
+    'chat_muted_by_user'
+  );
+  assert.equal(evaluateAiPaceGuard({ chatKey: chat2, text: 'resume', config: baseCfg, nowMs: 6_000 }).allow, true);
+});
+
+test('Direct AI provider presets configure Gemini and Grok over HTTPS', () => {
+  assert.ok(DIRECT_PROVIDER_PRESETS.gemini.baseUrl.startsWith('https://'));
+  assert.ok(DIRECT_PROVIDER_PRESETS.grok.baseUrl.startsWith('https://'));
+  assert.equal(DIRECT_PROVIDER_PRESETS.gemini.envVar, 'GEMINI_API_KEY');
+  assert.equal(DIRECT_PROVIDER_PRESETS.grok.envVar, 'GROK_API_KEY');
+});
+

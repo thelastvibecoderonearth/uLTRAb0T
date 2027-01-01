@@ -31,6 +31,26 @@ const gatewayDepthStorage = new AsyncLocalStorage<number>();
 const MAX_GATEWAY_RECURSION_DEPTH = 2;
 
 const memoryResponseCache = new Map<string, { text: string; modelId: string; expiresAt: number }>();
+const inFlightGatewayRequests = new Map<string, Promise<GatewayChatResult>>();
+let activeAiRequests = 0;
+
+export function getActiveAiRequestCount(): number {
+  return activeAiRequests;
+}
+
+export function buildInFlightDedupKey(req: GatewayChatRequest): string | null {
+  if (req.skipDedup) return null;
+  const userScope = req.userId || 'anon';
+  const lastMsg = req.messages[req.messages.length - 1];
+  const lastContent = typeof lastMsg?.content === 'string' ? lastMsg.content.trim() : '';
+  if (!lastContent || lastContent.length < 2) return null;
+  const digest = crypto
+    .createHash('sha256')
+    .update(JSON.stringify([userScope, req.feature, req.preferredModelId || '', req.messages.length, lastContent.slice(0, 400)]))
+    .digest('hex')
+    .slice(0, 24);
+  return `${userScope}:${req.feature}:${digest}`;
+}
 
 export function estimateTextTokens(text: string): number {
   if (!text) return 0;
@@ -392,6 +412,7 @@ export interface GatewayChatRequest {
   cacheScope?: string;
   cacheTtlSeconds?: number;
   contextHash?: string | null;
+  skipDedup?: boolean;
   validateReply?: (reply: string) => boolean;
 }
 
@@ -433,7 +454,17 @@ export async function executeOpenRouterGateway(
     };
   }
 
-  return gatewayDepthStorage.run(depth + 1, async () => {
+  const dedupKey = buildInFlightDedupKey(req);
+  if (dedupKey) {
+    const existing = inFlightGatewayRequests.get(dedupKey);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const runPromise = gatewayDepthStorage.run(depth + 1, async () => {
+    activeAiRequests += 1;
+    try {
     const controlCfg = await getAiControlConfig(pool);
     const estInputTokens = estimateMessagesTokens(req.messages);
 
@@ -716,6 +747,11 @@ export async function executeOpenRouterGateway(
                 });
                 if (res.status === 401 || res.status === 403) break;
                 if (res.status === 429 && /per[- ]?day|daily|requests per day/i.test(errText)) break;
+                // Brief exponential backoff for transient 429/5xx before trying next fallback candidate
+                if ((res.status === 429 || res.status >= 500) && overallDeadline - Date.now() > 3_500) {
+                  const backoffMs = Math.min(1_600, 250 * 2 ** Math.min(callsSent - 1, 3));
+                  await new Promise((r) => setTimeout(r, backoffMs));
+                }
                 continue;
               }
             }
@@ -899,106 +935,120 @@ export async function executeOpenRouterGateway(
       }
     }
 
-    // Optional paid provider fallback ONLY if admin explicitly disabled freeOnlyMode AND enabled allowPaidFallback
-    if (!controlCfg.freeOnlyMode && controlCfg.allowPaidFallback) {
-      const provRes = await pool
-        .query<{ id: string; name: string; provider_type: string; base_url: string; encrypted_api_key: string; default_model: string }>(
-          `SELECT id::text AS id, name, provider_type, base_url, encrypted_api_key, default_model
-           FROM ai_providers
-           WHERE enabled = true AND provider_type <> 'openrouter'
-           ORDER BY priority ASC
-           LIMIT 3`
-        )
-        .catch(() => ({ rows: [] as Array<{ id: string; name: string; provider_type: string; base_url: string; encrypted_api_key: string; default_model: string }> }));
+    // Direct Gemini / Grok keys enabled by admin act as fallback if OpenRouter fails;
+    // other paid providers only run when freeOnlyMode is off AND allowPaidFallback is on.
+    const allowPaidCustom = !controlCfg.freeOnlyMode && controlCfg.allowPaidFallback;
+    const provRes = await pool
+      .query<{ id: string; name: string; provider_type: string; base_url: string; encrypted_api_key: string; default_model: string }>(
+        allowPaidCustom
+          ? `SELECT id::text AS id, name, provider_type, base_url, encrypted_api_key, default_model
+             FROM ai_providers
+             WHERE enabled = true AND provider_type <> 'openrouter'
+             ORDER BY priority ASC
+             LIMIT 4`
+          : `SELECT id::text AS id, name, provider_type, base_url, encrypted_api_key, default_model
+             FROM ai_providers
+             WHERE enabled = true AND provider_type IN ('gemini', 'grok')
+             ORDER BY priority ASC
+             LIMIT 2`
+      )
+      .catch(() => ({ rows: [] as Array<{ id: string; name: string; provider_type: string; base_url: string; encrypted_api_key: string; default_model: string }> }));
 
-      for (const p of provRes.rows) {
-        if (!isProviderAllowedUnderFreeMode(p.provider_type, p.default_model, controlCfg.freeOnlyMode)) continue;
-        let key = '';
-        try {
-          key = p.encrypted_api_key ? decryptWorkerSecret(p.encrypted_api_key) : '';
-        } catch {
-          key = '';
-        }
-        if (!key) key = cleanEnv(`${p.provider_type.toUpperCase()}_API_KEY`);
-        if (!key) continue;
+    for (const p of provRes.rows) {
+      const isDirectEnabled = p.provider_type === 'gemini' || p.provider_type === 'grok';
+      if (!isDirectEnabled && !isProviderAllowedUnderFreeMode(p.provider_type, p.default_model, controlCfg.freeOnlyMode)) continue;
+      let key = '';
+      try {
+        key = p.encrypted_api_key ? decryptWorkerSecret(p.encrypted_api_key) : '';
+      } catch {
+        key = '';
+      }
+      if (!key) {
+        key =
+          cleanEnv(`${p.provider_type.toUpperCase()}_API_KEY`) ||
+          (p.provider_type === 'grok' ? cleanEnv('XAI_API_KEY') : '');
+      }
+      if (!key) continue;
 
-        const gate = await evaluateAiBudgetGate(pool, {
-          feature: req.feature,
-          userId: req.userId,
-          modelId: p.default_model,
-          isFreeRequest: false,
-          estimatedInputTokens: estInputTokens,
+      const gate = await evaluateAiBudgetGate(pool, {
+        feature: req.feature,
+        userId: req.userId,
+        modelId: p.default_model,
+        isFreeRequest: p.provider_type === 'gemini',
+        estimatedInputTokens: estInputTokens,
+      });
+      if (!gate.allowed) {
+        return {
+          ok: false,
+          blockedByBudget: true,
+          latencyMs: Date.now() - startedAt,
+          error: gate.reason,
+          attempts,
+        };
+      }
+
+      const t0 = Date.now();
+      try {
+        const base = p.base_url.trim().replace(/\/+$/, '');
+        const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+          body: JSON.stringify({
+            model: p.default_model,
+            messages: req.messages,
+            max_tokens: maxTokens,
+            ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
+            ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
+          }),
+          signal: AbortSignal.timeout(req.timeoutMs ?? 12_000),
         });
-        if (!gate.allowed) {
-          return {
-            ok: false,
-            blockedByBudget: true,
-            latencyMs: Date.now() - startedAt,
-            error: gate.reason,
-            attempts,
-          };
-        }
-
-        const t0 = Date.now();
-        try {
-          const base = p.base_url.trim().replace(/\/+$/, '');
-          const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-            body: JSON.stringify({
-              model: p.default_model,
-              messages: req.messages,
-              max_tokens: maxTokens,
-              ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),
-              ...(req.responseFormat ? { response_format: req.responseFormat } : {}),
-            }),
-            signal: AbortSignal.timeout(req.timeoutMs ?? 12_000),
-          });
-          const stepMs = Date.now() - t0;
-          if (!res.ok) continue;
-          const json = (await res.json()) as {
-            model?: string;
-            choices?: Array<{ message?: { content?: unknown }; text?: unknown }>;
-            usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-          };
-          const text = extractGatewayChoiceText(json.choices?.[0]);
-          const parsedJson = req.responseFormat ? parseStructuredJson(text) : undefined;
-          if (!text || (req.responseFormat && parsedJson === null) || (req.validateReply && !req.validateReply(text))) continue;
-          const promptTokens = json.usage?.prompt_tokens ?? estInputTokens;
-          const completionTokens = json.usage?.completion_tokens ?? estimateTextTokens(text);
-          const costUsd = Math.round(((promptTokens * 0.0000003) + (completionTokens * 0.0000012)) * 1_000_000) / 1_000_000;
-          void recordAiUsageTelemetry(pool, {
-            userId: req.userId,
-            providerId: p.id,
-            modelId: json.model || p.default_model,
-            feature: req.feature,
-            promptTokens,
-            completionTokens,
-            estimatedCostUsd: costUsd,
-            isFree: false,
-            apiKey: key,
-            status: 'ok',
-            latencyMs: stepMs,
-          });
-          attempts.push({ provider: p.name, model: json.model || p.default_model, ok: true, latencyMs: stepMs });
-          return {
-            ok: true,
-            text,
-            ...(req.responseFormat ? { parsedJson, usedStructuredOutput: true } : {}),
-            modelId: json.model || p.default_model,
-            providerName: p.name,
-            cached: false,
-            promptTokens,
-            completionTokens,
-            estimatedCostUsd: costUsd,
-            isFree: false,
-            latencyMs: Date.now() - startedAt,
-            attempts,
-          };
-        } catch {
-          // continue
-        }
+        const stepMs = Date.now() - t0;
+        if (!res.ok) continue;
+        const json = (await res.json()) as {
+          model?: string;
+          choices?: Array<{ message?: { content?: unknown }; text?: unknown }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        };
+        const text = extractGatewayChoiceText(json.choices?.[0]);
+        const parsedJson = req.responseFormat ? parseStructuredJson(text) : undefined;
+        if (!text || (req.responseFormat && parsedJson === null) || (req.validateReply && !req.validateReply(text))) continue;
+        const promptTokens = json.usage?.prompt_tokens ?? estInputTokens;
+        const completionTokens = json.usage?.completion_tokens ?? estimateTextTokens(text);
+        const isFreeProvider = p.provider_type === 'gemini';
+        const costUsd = isFreeProvider
+          ? 0
+          : Math.round(((promptTokens * 0.0000003) + (completionTokens * 0.0000012)) * 1_000_000) / 1_000_000;
+        void recordAiUsageTelemetry(pool, {
+          userId: req.userId,
+          providerId: p.id,
+          modelId: json.model || p.default_model,
+          feature: req.feature,
+          promptTokens,
+          completionTokens,
+          estimatedCostUsd: costUsd,
+          isFree: isFreeProvider,
+          apiKey: key,
+          status: 'ok',
+          latencyMs: stepMs,
+        });
+        attempts.push({ provider: p.name, model: json.model || p.default_model, ok: true, latencyMs: stepMs });
+        return {
+          ok: true,
+          text,
+          ...(req.responseFormat ? { parsedJson, usedStructuredOutput: true } : {}),
+          modelId: json.model || p.default_model,
+          providerName: p.name,
+          cached: false,
+          promptTokens,
+          completionTokens,
+          estimatedCostUsd: costUsd,
+          isFree: isFreeProvider,
+          latencyMs: Date.now() - startedAt,
+          attempts,
+        };
+      } catch {
+        // continue
       }
     }
 
@@ -1008,7 +1058,20 @@ export async function executeOpenRouterGateway(
       error: attempts[0]?.error || 'No verified OpenRouter model succeeded within quota/budget constraints.',
       attempts,
     };
+    } finally {
+      activeAiRequests = Math.max(0, activeAiRequests - 1);
+    }
   });
+
+  if (dedupKey) {
+    inFlightGatewayRequests.set(dedupKey, runPromise);
+    void runPromise.finally(() => {
+      if (inFlightGatewayRequests.get(dedupKey) === runPromise) {
+        inFlightGatewayRequests.delete(dedupKey);
+      }
+    });
+  }
+  return runPromise;
 }
 
 /**

@@ -19,7 +19,7 @@ import {
 } from './memory-pdf-service.js';
 import { getWorkerSigningSecret, inspectEncryptedCredsStatus } from './neon-auth-state.js';
 import { listRegistryModels, updateRegistryModelAdminConfig } from './openrouter-catalog.js';
-import { executeOpenRouterGateway } from './openrouter-gateway.js';
+import { executeOpenRouterGateway, getActiveAiRequestCount } from './openrouter-gateway.js';
 import { runSingleModelTest } from './openrouter-tester.js';
 import {
   deleteOpenRouterPoolKey,
@@ -31,6 +31,29 @@ import {
 } from './openrouter-quota.js';
 import { securityHeaders } from './admin-page.js';
 import { verifyAdminPin } from './admin-auth.js';
+import { getAiPaceConfig, saveAiPaceConfig } from './ai-pace-guard.js';
+import {
+  deleteDirectProviderKey,
+  isDirectProviderKey,
+  listDirectProviders,
+  saveDirectProviderConfig,
+  testDirectProvider,
+} from './direct-providers.js';
+import {
+  getLipwaPaymentStatusForUser,
+  getLipwaPublicConfig,
+  initiateLipwaStkPush,
+  saveLipwaConfig,
+  testLipwaConnection,
+} from './lipwa-service.js';
+import {
+  adjustAdminSubscription,
+  computeSubscriptionSnapshot,
+  deleteAdminPlan,
+  listAdminSubscriptions,
+  listAllAdminPlans,
+  upsertAdminPlan,
+} from './billing-admin.js';
 import { normalizeWhatsAppPhone, type WhatsAppSessionManager } from './session-manager.js';
 import {
   getStatusPreferences,
@@ -1918,6 +1941,111 @@ export async function handleWebApiRequest(
       }
     }
 
+    // ── AUTHENTICATED BILLING & LIPWA M-PESA STK PUSH ─────────────
+    if (method === 'GET' && pathname === '/api/billing/subscription') {
+      const [subRes, lipwaCfg] = await Promise.all([
+        ctx.pool
+          .query<{
+            plan_id: string;
+            plan_name: string;
+            price_kes: number;
+            duration_days: number;
+            monthly_message_limit: number;
+            status: string;
+            current_period_end: Date | null;
+          }>(
+            `SELECT s.plan_id,
+                    COALESCE(p.name, s.plan_id) AS plan_name,
+                    COALESCE(p.price_kes, 0) AS price_kes,
+                    COALESCE(p.duration_days, 30) AS duration_days,
+                    COALESCE(p.monthly_message_limit, 300) AS monthly_message_limit,
+                    s.status,
+                    s.current_period_end
+             FROM subscriptions s
+             LEFT JOIN plans p ON p.id = s.plan_id
+             WHERE s.user_id::text = $1
+             LIMIT 1`,
+            [userId]
+          )
+          .catch(() => ({
+            rows: [] as Array<{
+              plan_id: string;
+              plan_name: string;
+              price_kes: number;
+              duration_days: number;
+              monthly_message_limit: number;
+              status: string;
+              current_period_end: Date | null;
+            }>,
+          })),
+        getLipwaPublicConfig(ctx.pool).catch(() => ({ enabled: false })),
+      ]);
+
+      const row = subRes.rows[0];
+      const snap = computeSubscriptionSnapshot({
+        status: row?.status ?? null,
+        currentPeriodEnd: row?.current_period_end ?? null,
+      });
+      const active = snap.effectiveStatus === 'active';
+      sendJson(res, 200, {
+        ok: true,
+        lipwaEnabled: Boolean(lipwaCfg.enabled),
+        subscription: active && row
+          ? {
+              planId: row.plan_id,
+              planName: row.plan_name,
+              priceKes: Number(row.price_kes || 0),
+              durationDays: Number(row.duration_days || 30),
+              monthlyMessageLimit: Number(row.monthly_message_limit || 300),
+              status: row.status,
+              daysRemaining: snap.daysRemaining,
+              currentPeriodEnd: row.current_period_end ? row.current_period_end.toISOString() : null,
+            }
+          : null,
+        subscriptionState: row
+          ? {
+              effectiveStatus: snap.effectiveStatus,
+              status: row.status,
+              planId: row.plan_id,
+              planName: row.plan_name,
+              priceKes: Number(row.price_kes || 0),
+              daysRemaining: snap.daysRemaining,
+              currentPeriodEnd: row.current_period_end ? row.current_period_end.toISOString() : null,
+            }
+          : {
+              effectiveStatus: 'none',
+              status: 'none',
+              planId: 'free-starter',
+              planName: 'Free Starter',
+              priceKes: 0,
+              daysRemaining: 0,
+              currentPeriodEnd: null,
+            },
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/billing/lipwa/stkpush') {
+      const body = await readJsonBody(req);
+      const planId = typeof body.planId === 'string' ? body.planId.trim().slice(0, 64) : '';
+      const phone = typeof body.phone === 'string' ? body.phone.trim().slice(0, 24) : '';
+      if (!planId || !phone) {
+        sendJson(res, 400, { ok: false, error: 'Select a plan and enter your M-Pesa phone number.' });
+        return true;
+      }
+      const result = await initiateLipwaStkPush(ctx.pool, { userId, planId, phone });
+      sendJson(res, result.ok ? 200 : 400, result);
+      return true;
+    }
+
+    const lipwaStatusMatch = pathname.match(/^\/api\/billing\/lipwa\/status\/([^/]+)$/);
+    if (method === 'GET' && lipwaStatusMatch) {
+      const paymentId = decodeURIComponent(lipwaStatusMatch[1]).trim();
+      const result = await getLipwaPaymentStatusForUser(ctx.pool, { paymentId, userId });
+      sendJson(res, result.ok ? 200 : 404, result);
+      return true;
+    }
+
     // ── ADMIN-ONLY ENDPOINTS ──────────────────────────────────────
     if (pathname.startsWith('/api/admin/')) {
       if (!isAdmin) {
@@ -2171,6 +2299,370 @@ export async function handleWebApiRequest(
       if (method === 'DELETE' && keyDelMatch) {
         await deleteOpenRouterPoolKey(ctx.pool, decodeURIComponent(keyDelMatch[1]));
         sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      // ── ADMIN: LIPWA M-PESA STK PUSH CONFIG ─────────────────────
+      if (method === 'GET' && pathname === '/api/admin/lipwa') {
+        const config = await getLipwaPublicConfig(ctx.pool);
+        sendJson(res, 200, { ok: true, config });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/lipwa') {
+        const body = await readJsonBody(req);
+        const config = await saveLipwaConfig(ctx.pool, {
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          email: typeof body.email === 'string' ? body.email : undefined,
+          channelId: typeof body.channelId === 'string' ? body.channelId : undefined,
+          password: typeof body.password === 'string' ? body.password : undefined,
+        });
+        sendJson(res, 200, { ok: true, config });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/lipwa/test') {
+        const probe = await testLipwaConnection(ctx.pool);
+        sendJson(res, 200, probe);
+        return true;
+      }
+
+      // ── ADMIN: DIRECT GEMINI & GROK API KEYS ────────────────────
+      if (method === 'GET' && pathname === '/api/admin/direct-providers') {
+        const providers = await listDirectProviders(ctx.pool);
+        sendJson(res, 200, { ok: true, providers });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/direct-providers') {
+        const body = await readJsonBody(req);
+        const rawProvider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+        if (!isDirectProviderKey(rawProvider)) {
+          sendJson(res, 400, { error: 'Provider must be "gemini" or "grok".' });
+          return true;
+        }
+        const saved = await saveDirectProviderConfig(ctx.pool, {
+          provider: rawProvider,
+          apiKey: typeof body.apiKey === 'string' ? body.apiKey : undefined,
+          defaultModel: typeof body.defaultModel === 'string' ? body.defaultModel : undefined,
+          enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+          priority: typeof body.priority === 'number' ? body.priority : undefined,
+        });
+        sendJson(res, 200, { ok: true, provider: saved });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/direct-providers/test') {
+        const body = await readJsonBody(req);
+        const rawProvider = typeof body.provider === 'string' ? body.provider.trim().toLowerCase() : '';
+        if (!isDirectProviderKey(rawProvider)) {
+          sendJson(res, 400, { error: 'Provider must be "gemini" or "grok".' });
+          return true;
+        }
+        const probe = await testDirectProvider(ctx.pool, rawProvider);
+        sendJson(res, 200, probe);
+        return true;
+      }
+
+      const directDelMatch = pathname.match(/^\/api\/admin\/direct-providers\/([^/]+)$/);
+      if (method === 'DELETE' && directDelMatch) {
+        const rawProvider = decodeURIComponent(directDelMatch[1]).trim().toLowerCase();
+        if (!isDirectProviderKey(rawProvider)) {
+          sendJson(res, 400, { error: 'Provider must be "gemini" or "grok".' });
+          return true;
+        }
+        await deleteDirectProviderKey(ctx.pool, rawProvider);
+        sendJson(res, 200, { ok: true });
+        return true;
+      }
+
+      // ── ADMIN: PER-TEXT RATE LIMIT & SMART STOP-TEXTING ─────────
+      if (method === 'GET' && pathname === '/api/admin/ai-pace') {
+        const config = await getAiPaceConfig(ctx.pool, true);
+        sendJson(res, 200, { ok: true, config });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/ai-pace') {
+        const body = await readJsonBody(req);
+        const config = await saveAiPaceConfig(ctx.pool, body as Record<string, unknown>);
+        sendJson(res, 200, { ok: true, config });
+        return true;
+      }
+
+      // ── ADMIN: REAL-TIME MONITORING & PER-ACCOUNT LIMITS ────────
+      if (method === 'GET' && pathname === '/api/admin/monitoring') {
+        const queueMetrics = ctx.manager.getWorkerQueueMetrics();
+        const activeAiRequests = getActiveAiRequestCount();
+
+        const [connAgg, usage24h, modelDist, accountRows] = await Promise.all([
+          ctx.pool
+            .query<{
+              total: string;
+              connected: string;
+              reconnecting: string;
+              disconnected: string;
+            }>(
+              `SELECT
+                 COUNT(*)::text AS total,
+                 COUNT(*) FILTER (WHERE status = 'connected')::text AS connected,
+                 COUNT(*) FILTER (WHERE status IN ('connecting', 'pairing', 'qr_pending'))::text AS reconnecting,
+                 COUNT(*) FILTER (WHERE status NOT IN ('connected', 'connecting', 'pairing', 'qr_pending'))::text AS disconnected
+               FROM bot_connections`
+            )
+            .catch(() => ({ rows: [{ total: '0', connected: '0', reconnecting: '0', disconnected: '0' }] })),
+          ctx.pool
+            .query<{
+              total_requests: string;
+              failed_requests: string;
+              cached_requests: string;
+              prompt_tokens: string;
+              completion_tokens: string;
+              total_tokens: string;
+              estimated_cost_usd: string;
+              avg_latency_ms: string;
+            }>(
+              `SELECT
+                 COUNT(*)::text AS total_requests,
+                 COUNT(*) FILTER (WHERE status <> 'ok')::text AS failed_requests,
+                 COUNT(*) FILTER (WHERE cached = true)::text AS cached_requests,
+                 COALESCE(SUM(prompt_tokens), 0)::text AS prompt_tokens,
+                 COALESCE(SUM(completion_tokens), 0)::text AS completion_tokens,
+                 COALESCE(SUM(total_tokens), 0)::text AS total_tokens,
+                 COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd,
+                 COALESCE(AVG(NULLIF(latency_ms, 0)), 0)::text AS avg_latency_ms
+               FROM ai_usage
+               WHERE created_at >= NOW() - INTERVAL '24 hours'`
+            )
+            .catch(() => ({
+              rows: [
+                {
+                  total_requests: '0',
+                  failed_requests: '0',
+                  cached_requests: '0',
+                  prompt_tokens: '0',
+                  completion_tokens: '0',
+                  total_tokens: '0',
+                  estimated_cost_usd: '0',
+                  avg_latency_ms: '0',
+                },
+              ],
+            })),
+          ctx.pool
+            .query<{
+              model_id: string;
+              requests: string;
+              failed: string;
+              prompt_tokens: string;
+              completion_tokens: string;
+              total_tokens: string;
+              estimated_cost_usd: string;
+              avg_latency_ms: string;
+            }>(
+              `SELECT
+                 COALESCE(NULLIF(model_id, ''), 'unknown') AS model_id,
+                 COUNT(*)::text AS requests,
+                 COUNT(*) FILTER (WHERE status <> 'ok')::text AS failed,
+                 COALESCE(SUM(prompt_tokens), 0)::text AS prompt_tokens,
+                 COALESCE(SUM(completion_tokens), 0)::text AS completion_tokens,
+                 COALESCE(SUM(total_tokens), 0)::text AS total_tokens,
+                 COALESCE(SUM(estimated_cost_usd), 0)::text AS estimated_cost_usd,
+                 COALESCE(AVG(NULLIF(latency_ms, 0)), 0)::text AS avg_latency_ms
+               FROM ai_usage
+               WHERE created_at >= NOW() - INTERVAL '24 hours'
+               GROUP BY 1
+               ORDER BY COUNT(*) DESC
+               LIMIT 25`
+            )
+            .catch(() => ({ rows: [] })),
+          ctx.pool
+            .query<{
+              user_id: string;
+              full_name: string | null;
+              email: string | null;
+              wa_status: string | null;
+              daily_ai_limit: number | null;
+              welcome_sent_at: string | null;
+              requests_24h: string;
+              failed_24h: string;
+              tokens_24h: string;
+              cost_usd_24h: string;
+            }>(
+              `SELECT
+                 u.id::text AS user_id,
+                 u.full_name,
+                 u.email,
+                 bc.status AS wa_status,
+                 s.daily_ai_limit,
+                 bc.welcome_sent_at::text AS welcome_sent_at,
+                 COALESCE(au.requests_24h, 0)::text AS requests_24h,
+                 COALESCE(au.failed_24h, 0)::text AS failed_24h,
+                 COALESCE(au.tokens_24h, 0)::text AS tokens_24h,
+                 COALESCE(au.cost_usd_24h, 0)::text AS cost_usd_24h
+               FROM users u
+               LEFT JOIN bot_connections bc ON bc.user_id = u.id
+               LEFT JOIN bot_user_settings s ON s.user_id = u.id
+               LEFT JOIN (
+                 SELECT
+                   user_id,
+                   COUNT(*) AS requests_24h,
+                   COUNT(*) FILTER (WHERE status <> 'ok') AS failed_24h,
+                   COALESCE(SUM(total_tokens), 0) AS tokens_24h,
+                   COALESCE(SUM(estimated_cost_usd), 0) AS cost_usd_24h
+                 FROM ai_usage
+                 WHERE created_at >= NOW() - INTERVAL '24 hours'
+                 GROUP BY user_id
+               ) au ON au.user_id = u.id
+               ORDER BY COALESCE(au.requests_24h, 0) DESC, u.created_at DESC
+               LIMIT 100`
+            )
+            .catch(() => ({ rows: [] })),
+        ]);
+
+        const conn = connAgg.rows[0] || { total: '0', connected: '0', reconnecting: '0', disconnected: '0' };
+        const u24 = usage24h.rows[0] || {
+          total_requests: '0',
+          failed_requests: '0',
+          cached_requests: '0',
+          prompt_tokens: '0',
+          completion_tokens: '0',
+          total_tokens: '0',
+          estimated_cost_usd: '0',
+          avg_latency_ms: '0',
+        };
+
+        sendJson(res, 200, {
+          ok: true,
+          capturedAt: new Date().toISOString(),
+          worker: {
+            ...queueMetrics,
+            activeAiRequests,
+          },
+          accounts: {
+            total: Number(conn.total || 0),
+            connected: Number(conn.connected || 0),
+            reconnecting: Number(conn.reconnecting || 0),
+            disconnected: Number(conn.disconnected || 0),
+          },
+          ai24h: {
+            totalRequests: Number(u24.total_requests || 0),
+            failedRequests: Number(u24.failed_requests || 0),
+            cachedRequests: Number(u24.cached_requests || 0),
+            promptTokens: Number(u24.prompt_tokens || 0),
+            completionTokens: Number(u24.completion_tokens || 0),
+            totalTokens: Number(u24.total_tokens || 0),
+            estimatedCostUsd: Number(Number(u24.estimated_cost_usd || 0).toFixed(6)),
+            avgLatencyMs: Math.round(Number(u24.avg_latency_ms || 0)),
+          },
+          modelDistribution: modelDist.rows.map((r) => ({
+            modelId: r.model_id,
+            requests: Number(r.requests || 0),
+            failed: Number(r.failed || 0),
+            promptTokens: Number(r.prompt_tokens || 0),
+            completionTokens: Number(r.completion_tokens || 0),
+            totalTokens: Number(r.total_tokens || 0),
+            estimatedCostUsd: Number(Number(r.estimated_cost_usd || 0).toFixed(6)),
+            avgLatencyMs: Math.round(Number(r.avg_latency_ms || 0)),
+          })),
+          accountUsage: accountRows.rows.map((r) => ({
+            userId: r.user_id,
+            fullName: r.full_name || r.email || 'Account',
+            waStatus: r.wa_status || 'unlinked',
+            dailyAiLimit: r.daily_ai_limit,
+            welcomeSentAt: r.welcome_sent_at,
+            requests24h: Number(r.requests_24h || 0),
+            failed24h: Number(r.failed_24h || 0),
+            tokens24h: Number(r.tokens_24h || 0),
+            costUsd24h: Number(Number(r.cost_usd_24h || 0).toFixed(6)),
+          })),
+        });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/monitoring/account-limit') {
+        const body = await readJsonBody(req);
+        const userId = String(body.userId || '').trim();
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
+          sendJson(res, 400, { ok: false, error: 'Invalid userId.' });
+          return true;
+        }
+        const rawLimit = body.dailyLimit;
+        let dailyLimit: number | null = null;
+        if (rawLimit !== null && rawLimit !== undefined && rawLimit !== '') {
+          const parsed = Number(rawLimit);
+          if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 1 || parsed > 100000) {
+            sendJson(res, 400, { ok: false, error: 'dailyLimit must be an integer between 1 and 100000, or null for default.' });
+            return true;
+          }
+          dailyLimit = parsed;
+        }
+        const exists = await ctx.pool
+          .query<{ id: string }>(`SELECT id::text AS id FROM users WHERE id = $1 LIMIT 1`, [userId])
+          .catch(() => ({ rows: [] as Array<{ id: string }> }));
+        if (!exists.rows[0]) {
+          sendJson(res, 404, { ok: false, error: 'User not found.' });
+          return true;
+        }
+        await ctx.pool.query(
+          `INSERT INTO bot_user_settings (user_id, daily_ai_limit, updated_at)
+           VALUES ($1, $2, NOW())
+           ON CONFLICT (user_id)
+           DO UPDATE SET daily_ai_limit = EXCLUDED.daily_ai_limit, updated_at = NOW()`,
+          [userId, dailyLimit]
+        );
+        sendJson(res, 200, { ok: true, userId, dailyLimit });
+        return true;
+      }
+
+      // ── ADMIN: PLANS, PRICES & SUBSCRIPTION MANAGEMENT ──────────
+      if (method === 'GET' && pathname === '/api/admin/plans') {
+        const plans = await listAllAdminPlans(ctx.pool);
+        sendJson(res, 200, { ok: true, plans });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/plans') {
+        const body = await readJsonBody(req);
+        const result = await upsertAdminPlan(ctx.pool, body as Record<string, unknown>);
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return true;
+        }
+        const plans = await listAllAdminPlans(ctx.pool);
+        sendJson(res, 200, { ok: true, plan: result.plan, plans });
+        return true;
+      }
+
+      const adminPlanDeleteMatch = pathname.match(/^\/api\/admin\/plans\/([^/]+)$/);
+      if (method === 'DELETE' && adminPlanDeleteMatch) {
+        const planId = decodeURIComponent(adminPlanDeleteMatch[1]);
+        const result = await deleteAdminPlan(ctx.pool, planId);
+        if (!result.ok) {
+          sendJson(res, 400, result);
+          return true;
+        }
+        const plans = await listAllAdminPlans(ctx.pool);
+        sendJson(res, 200, { ok: true, mode: result.mode, plans });
+        return true;
+      }
+
+      if (method === 'GET' && pathname === '/api/admin/subscriptions') {
+        const [plans, subscriptions] = await Promise.all([
+          listAllAdminPlans(ctx.pool),
+          listAdminSubscriptions(ctx.pool),
+        ]);
+        sendJson(res, 200, { ok: true, plans, subscriptions });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/subscriptions/adjust') {
+        const body = await readJsonBody(req);
+        const result = await adjustAdminSubscription(ctx.pool, body as Record<string, unknown>);
+        if (!result.ok) {
+          sendJson(res, result.statusCode ?? 400, { ok: false, error: result.error });
+          return true;
+        }
+        sendJson(res, 200, result);
         return true;
       }
 

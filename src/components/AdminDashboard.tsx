@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   Code2,
   Cpu,
+  CreditCard,
   Download,
   FileText,
   KeyRound,
@@ -26,8 +27,9 @@ import { AdminWorkspaceSkeleton } from './LoadingSkeletons';
 import TextSizeControl from './TextSizeControl';
 import WorkerIntelligenceCenter from './WorkerIntelligenceCenter';
 import EmbedHtmlCard from './EmbedHtmlCard';
+import AdminBillingPanel from './AdminBillingPanel';
 
-type AdminTab = 'overview' | 'users' | 'fleet' | 'ai_pool' | 'features' | 'memory' | 'worker_intel' | 'embed' | 'logs';
+type AdminTab = 'overview' | 'monitoring' | 'users' | 'fleet' | 'ai_pool' | 'plans' | 'lipwa' | 'features' | 'memory' | 'worker_intel' | 'embed' | 'logs';
 
 interface AdminOverviewData {
   ok: boolean;
@@ -136,11 +138,51 @@ interface ActivityEntry {
   durationMs?: number;
 }
 
+interface LipwaConfigState {
+  configured: boolean;
+  enabled: boolean;
+  email: string;
+  channelId: string;
+  hasPassword: boolean;
+  baseUrl: string;
+  originUrl: string;
+  updatedAt: string | null;
+}
+
+interface DirectProviderRow {
+  provider: 'gemini' | 'grok';
+  label: string;
+  configured: boolean;
+  enabled: boolean;
+  maskedKey: string | null;
+  source: 'database' | 'env' | 'none';
+  defaultModel: string;
+  recommendedModels: string[];
+  priority: number;
+  lastStatus: string;
+  lastError: string | null;
+  lastCheckedAt: string | null;
+}
+
+interface AiPaceConfigState {
+  enabled: boolean;
+  minCooldownMs: number;
+  maxRepliesPerMinute: number;
+  maxRepliesPerHour: number;
+  maxConsecutiveReplies: number;
+  pauseMinutes: number;
+  duplicateWindowMs: number;
+  stopOnClosers: boolean;
+}
+
 const ADMIN_NAV: Array<{ key: AdminTab; label: string; icon: React.ReactNode }> = [
   { key: 'overview', label: 'Overview', icon: <LayoutDashboard className="h-4 w-4" /> },
+  { key: 'monitoring', label: 'Monitoring', icon: <Activity className="h-4 w-4" /> },
   { key: 'users', label: 'Users', icon: <Users className="h-4 w-4" /> },
   { key: 'fleet', label: 'WhatsApp Fleet', icon: <Smartphone className="h-4 w-4" /> },
   { key: 'ai_pool', label: 'AI Pool & Credits', icon: <KeyRound className="h-4 w-4" /> },
+  { key: 'plans', label: 'Plans & Subs', icon: <CreditCard className="h-4 w-4" /> },
+  { key: 'lipwa', label: 'Lipwa M-Pesa', icon: <CreditCard className="h-4 w-4" /> },
   { key: 'features', label: 'Feature Flags', icon: <ToggleRight className="h-4 w-4" /> },
   { key: 'memory', label: 'Memory PDFs', icon: <FileText className="h-4 w-4" /> },
   { key: 'worker_intel', label: 'Worker Intel', icon: <Server className="h-4 w-4" /> },
@@ -201,6 +243,95 @@ export default function AdminDashboard({
   const [logs, setLogs] = useState<ActivityEntry[]>([]);
   const [pingingFleet, setPingingFleet] = useState(false);
   const [confirmDeleteKeyId, setConfirmDeleteKeyId] = useState<string | null>(null);
+  const [lipwaCfg, setLipwaCfg] = useState<LipwaConfigState>({
+    configured: false,
+    enabled: false,
+    email: '',
+    channelId: '',
+    hasPassword: false,
+    baseUrl: 'https://pay.lipwa.app',
+    originUrl: 'https://account.lipwa.app',
+    updatedAt: null,
+  });
+  const [lipwaPasswordInput, setLipwaPasswordInput] = useState('');
+  const [busyLipwa, setBusyLipwa] = useState(false);
+  const [lipwaTestMsg, setLipwaTestMsg] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const [directProviders, setDirectProviders] = useState<DirectProviderRow[]>([]);
+  const [directKeyInputs, setDirectKeyInputs] = useState<Record<string, string>>({ gemini: '', grok: '' });
+  const [directModelInputs, setDirectModelInputs] = useState<Record<string, string>>({});
+  const [busyDirect, setBusyDirect] = useState<string | null>(null);
+  const [directTestMsg, setDirectTestMsg] = useState<Record<string, { ok: boolean; detail: string }>>({});
+
+  const [aiPace, setAiPace] = useState<AiPaceConfigState>({
+    enabled: true,
+    minCooldownMs: 3500,
+    maxRepliesPerMinute: 6,
+    maxRepliesPerHour: 35,
+    maxConsecutiveReplies: 10,
+    pauseMinutes: 10,
+    duplicateWindowMs: 45000,
+    stopOnClosers: true,
+  });
+  const [busyPace, setBusyPace] = useState(false);
+
+  const [monitoring, setMonitoring] = useState<{
+    capturedAt: string;
+    worker: {
+      connectedAccounts: number;
+      disconnectedAccounts: number;
+      reconnectingAccounts: number;
+      totalSockets: number;
+      desiredAccounts: number;
+      inFlightAiReplies: number;
+      activeAiRequests: number;
+      maxConcurrentAccounts: number;
+      scheduler: {
+        maxGlobalConcurrency: number;
+        maxPerAccountConcurrency: number;
+        activeGlobal: number;
+        pendingTasks: number;
+        queuedAccounts: number;
+        completedCount: number;
+        failedCount: number;
+        droppedCount: number;
+      };
+    };
+    accounts: { total: number; connected: number; reconnecting: number; disconnected: number };
+    ai24h: {
+      totalRequests: number;
+      failedRequests: number;
+      cachedRequests: number;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+      avgLatencyMs: number;
+    };
+    modelDistribution: Array<{
+      modelId: string;
+      requests: number;
+      failed: number;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+      estimatedCostUsd: number;
+      avgLatencyMs: number;
+    }>;
+    accountUsage: Array<{
+      userId: string;
+      fullName: string;
+      waStatus: string;
+      dailyAiLimit: number | null;
+      welcomeSentAt: string | null;
+      requests24h: number;
+      failed24h: number;
+      tokens24h: number;
+      costUsd24h: number;
+    }>;
+  } | null>(null);
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({});
+  const [savingLimitUserId, setSavingLimitUserId] = useState<string | null>(null);
 
   const loadOverview = useCallback(async () => {
     try {
@@ -217,6 +348,32 @@ export default function AdminDashboard({
   const loadTabData = useCallback(async (activeTab: AdminTab) => {
     try {
       if (activeTab === 'overview') await loadOverview();
+      if (activeTab === 'monitoring') {
+        const res = await apiFetch<{
+          ok: boolean;
+          capturedAt: string;
+          worker: NonNullable<typeof monitoring>['worker'];
+          accounts: NonNullable<typeof monitoring>['accounts'];
+          ai24h: NonNullable<typeof monitoring>['ai24h'];
+          modelDistribution: NonNullable<typeof monitoring>['modelDistribution'];
+          accountUsage: NonNullable<typeof monitoring>['accountUsage'];
+        }>('/api/admin/monitoring');
+        setMonitoring({
+          capturedAt: res.capturedAt,
+          worker: res.worker,
+          accounts: res.accounts,
+          ai24h: res.ai24h,
+          modelDistribution: res.modelDistribution || [],
+          accountUsage: res.accountUsage || [],
+        });
+        setLimitDrafts((prev) => {
+          const next = { ...prev };
+          for (const row of res.accountUsage || []) {
+            next[row.userId] = row.dailyAiLimit ? String(row.dailyAiLimit) : '';
+          }
+          return next;
+        });
+      }
       if (activeTab === 'users') {
         const res = await apiFetch<{ users: AdminUserRow[] }>('/api/admin/users');
         setUsers(res.users || []);
@@ -226,11 +383,15 @@ export default function AdminDashboard({
         setFleet(res.sessions || []);
       }
       if (activeTab === 'ai_pool') {
-        const res = await apiFetch<{
-          keys: OpenRouterKeyRow[];
-          models: ModelRow[];
-          control: AiControlConfig;
-        }>('/api/admin/ai-pool');
+        const [res, directRes, paceRes] = await Promise.all([
+          apiFetch<{
+            keys: OpenRouterKeyRow[];
+            models: ModelRow[];
+            control: AiControlConfig;
+          }>('/api/admin/ai-pool'),
+          apiFetch<{ providers: DirectProviderRow[] }>('/api/admin/direct-providers').catch(() => ({ providers: [] })),
+          apiFetch<{ config: AiPaceConfigState }>('/api/admin/ai-pace').catch(() => ({ config: null })),
+        ]);
         setKeys(res.keys || []);
         setModels(res.models || []);
         if (res.control) {
@@ -242,6 +403,21 @@ export default function AdminDashboard({
               : prev.fallbackOrder,
           }));
         }
+        if (Array.isArray(directRes.providers)) {
+          setDirectProviders(directRes.providers);
+          setDirectModelInputs((prev) => {
+            const next = { ...prev };
+            for (const p of directRes.providers) {
+              if (!next[p.provider]) next[p.provider] = p.defaultModel;
+            }
+            return next;
+          });
+        }
+        if (paceRes.config) setAiPace(paceRes.config);
+      }
+      if (activeTab === 'lipwa') {
+        const res = await apiFetch<{ config: LipwaConfigState }>('/api/admin/lipwa');
+        if (res.config) setLipwaCfg(res.config);
       }
       if (activeTab === 'features') {
         const res = await apiFetch<{ flags: Record<string, boolean> }>('/api/admin/features');
@@ -410,6 +586,139 @@ export default function AdminDashboard({
     setConfirmDeleteKeyId(null);
     setKeys((prev) => prev.filter((k) => k.id !== id));
     setNotice('API key removed from pool.');
+  }
+
+  async function handleSaveLipwa(e: React.FormEvent) {
+    e.preventDefault();
+    setBusyLipwa(true);
+    setError('');
+    setNotice('');
+    setLipwaTestMsg(null);
+    try {
+      const res = await apiFetch<{ config: LipwaConfigState }>('/api/admin/lipwa', {
+        method: 'POST',
+        body: JSON.stringify({
+          enabled: lipwaCfg.enabled,
+          email: lipwaCfg.email,
+          channelId: lipwaCfg.channelId,
+          ...(lipwaPasswordInput.trim() ? { password: lipwaPasswordInput.trim() } : {}),
+        }),
+      });
+      setLipwaCfg(res.config);
+      setLipwaPasswordInput('');
+      setNotice('Lipwa M-Pesa settings saved securely (password encrypted).');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save Lipwa settings.');
+    } finally {
+      setBusyLipwa(false);
+    }
+  }
+
+  async function handleTestLipwa() {
+    setBusyLipwa(true);
+    setLipwaTestMsg(null);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>('/api/admin/lipwa/test', { method: 'POST' });
+      setLipwaTestMsg(res);
+      if (res.ok) setNotice(res.message);
+      else setError(res.message);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Lipwa connection test failed.';
+      setLipwaTestMsg({ ok: false, message: msg });
+      setError(msg);
+    } finally {
+      setBusyLipwa(false);
+    }
+  }
+
+  async function handleSaveDirectProvider(row: DirectProviderRow, nextEnabled?: boolean) {
+    setBusyDirect(row.provider);
+    setError('');
+    setNotice('');
+    try {
+      const apiKey = (directKeyInputs[row.provider] || '').trim();
+      const res = await apiFetch<{ provider: DirectProviderRow }>('/api/admin/direct-providers', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: row.provider,
+          ...(apiKey ? { apiKey } : {}),
+          defaultModel: directModelInputs[row.provider] || row.defaultModel,
+          enabled: nextEnabled !== undefined ? nextEnabled : row.enabled,
+        }),
+      });
+      setDirectProviders((prev) => prev.map((p) => (p.provider === row.provider ? res.provider : p)));
+      setDirectKeyInputs((prev) => ({ ...prev, [row.provider]: '' }));
+      setNotice(`${row.label} settings saved securely.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed saving ${row.label}.`);
+    } finally {
+      setBusyDirect(null);
+    }
+  }
+
+  async function handleTestDirectProvider(row: DirectProviderRow) {
+    setBusyDirect(row.provider);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{ ok: boolean; latencyMs: number; model: string; sampleOutput?: string; error?: string }>(
+        '/api/admin/direct-providers/test',
+        { method: 'POST', body: JSON.stringify({ provider: row.provider }) }
+      );
+      const detail = res.ok
+        ? `OK (${res.latencyMs}ms · ${res.model}): "${res.sampleOutput || 'OK'}"`
+        : res.error || 'Probe failed';
+      setDirectTestMsg((prev) => ({ ...prev, [row.provider]: { ok: res.ok, detail } }));
+      if (res.ok) setNotice(`${row.label} verified — ${detail}`);
+      else setError(`${row.label} failed — ${detail}`);
+      await loadTabData('ai_pool');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Test failed';
+      setDirectTestMsg((prev) => ({ ...prev, [row.provider]: { ok: false, detail: msg } }));
+      setError(msg);
+    } finally {
+      setBusyDirect(null);
+    }
+  }
+
+  async function handleDeleteDirectProvider(row: DirectProviderRow) {
+    setBusyDirect(row.provider);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch(`/api/admin/direct-providers/${encodeURIComponent(row.provider)}`, { method: 'DELETE' });
+      setNotice(`${row.label} key removed.`);
+      setDirectTestMsg((prev) => {
+        const next = { ...prev };
+        delete next[row.provider];
+        return next;
+      });
+      await loadTabData('ai_pool');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed removing ${row.label}.`);
+    } finally {
+      setBusyDirect(null);
+    }
+  }
+
+  async function handleSaveAiPace() {
+    setBusyPace(true);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{ config: AiPaceConfigState }>('/api/admin/ai-pace', {
+        method: 'POST',
+        body: JSON.stringify(aiPace),
+      });
+      if (res.config) setAiPace(res.config);
+      setNotice('Per-text rate limiting & smart stop-texting rules saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save pacing rules.');
+    } finally {
+      setBusyPace(false);
+    }
   }
 
   async function handleToggleModelEnabled(model: ModelRow) {
@@ -1011,6 +1320,198 @@ export default function AdminDashboard({
               </div>
             </section>
 
+            {/* DIRECT GEMINI & GROK API KEYS */}
+            <section className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+              <div>
+                <h3 className="font-display text-sm font-semibold text-white">Direct AI Provider Keys (Gemini &amp; Grok)</h3>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Keys are stored encrypted in PostgreSQL and never exposed to browsers. Used automatically as direct fallback if OpenRouter fails.
+                </p>
+              </div>
+              <div className="grid gap-3 md:grid-cols-2">
+                {directProviders.map((prov) => {
+                  const testMsg = directTestMsg[prov.provider];
+                  const isBusy = busyDirect === prov.provider;
+                  return (
+                    <div key={prov.provider} className="rounded-xl border border-white/10 bg-[#0D121A] p-4 space-y-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <p className="font-display text-sm font-semibold text-white">{prov.label}</p>
+                          <p className="font-mono text-[11px] text-zinc-400">
+                            {prov.maskedKey ? `${prov.maskedKey} (${prov.source})` : 'No key saved'}
+                          </p>
+                        </div>
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 px-2.5 py-1 text-[11px]">
+                          <input
+                            type="checkbox"
+                            checked={prov.enabled}
+                            disabled={isBusy}
+                            onChange={(e) => void handleSaveDirectProvider(prov, e.target.checked)}
+                            className="h-3.5 w-3.5 accent-[#10B981]"
+                          />
+                          Enabled
+                        </label>
+                      </div>
+                      <div className="space-y-2">
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          placeholder={prov.configured ? 'Leave blank to keep saved key' : `Paste ${prov.label} key`}
+                          value={directKeyInputs[prov.provider] || ''}
+                          onChange={(e) => setDirectKeyInputs((prev) => ({ ...prev, [prov.provider]: e.target.value }))}
+                          className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                        />
+                        <input
+                          type="text"
+                          list={`models-${prov.provider}`}
+                          placeholder="Default model"
+                          value={directModelInputs[prov.provider] ?? prov.defaultModel}
+                          onChange={(e) => setDirectModelInputs((prev) => ({ ...prev, [prov.provider]: e.target.value }))}
+                          className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                        />
+                        <datalist id={`models-${prov.provider}`}>
+                          {prov.recommendedModels.map((m) => (
+                            <option key={m} value={m} />
+                          ))}
+                        </datalist>
+                      </div>
+                      {testMsg && (
+                        <p className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${testMsg.ok ? 'border-[#10B981]/35 bg-[#10B981]/10 text-[#34D399]' : 'border-red-900/50 bg-red-950/30 text-red-300'}`}>
+                          {testMsg.detail}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleSaveDirectProvider(prov)}
+                          className="neon-glow-btn min-h-[34px] rounded-lg bg-[#10B981] px-3 text-[11px] font-semibold text-[#04120B] disabled:opacity-50"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy || !prov.configured}
+                          onClick={() => void handleTestDirectProvider(prov)}
+                          className="min-h-[34px] rounded-lg border border-[#38BDF8]/40 px-3 text-[11px] font-medium text-[#38BDF8] disabled:opacity-40"
+                        >
+                          Test Live
+                        </button>
+                        {prov.source === 'database' && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDeleteDirectProvider(prov)}
+                            className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-red-900/50 px-3 text-[11px] text-red-300 disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" /> Delete
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* PER-TEXT RATE LIMITING & SMART STOP-TEXTING */}
+            <section className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="font-display text-sm font-semibold text-white">Rate Limiting &amp; Smart Stop-Texting</h3>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Throttles rapid spam bursts, pauses on natural closers (ok, sawa, thanks, 👍), honors stop requests (24h mute), and breaks endless AI loops.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyPace}
+                  onClick={() => void handleSaveAiPace()}
+                  className="neon-glow-btn min-h-[36px] rounded-xl bg-[#10B981] px-4 text-xs font-semibold text-[#04120B] disabled:opacity-50"
+                >
+                  {busyPace ? 'Saving…' : 'Save Pacing'}
+                </button>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
+                <label className="flex min-h-[42px] cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-[#0D121A] px-3">
+                  <span>Enable Per-Chat Rate Limiting</span>
+                  <input
+                    type="checkbox"
+                    checked={aiPace.enabled}
+                    onChange={(e) => setAiPace({ ...aiPace, enabled: e.target.checked })}
+                    className="h-4 w-4 accent-[#10B981]"
+                  />
+                </label>
+                <label className="flex min-h-[42px] cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-[#0D121A] px-3">
+                  <span>Stop on Closers (ok / sawa / thanks / 👍)</span>
+                  <input
+                    type="checkbox"
+                    checked={aiPace.stopOnClosers}
+                    onChange={(e) => setAiPace({ ...aiPace, stopOnClosers: e.target.checked })}
+                    className="h-4 w-4 accent-[#10B981]"
+                  />
+                </label>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5 text-xs">
+                <div>
+                  <label className="mb-1 block text-zinc-400">Cooldown (sec)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    step={0.5}
+                    value={Math.round((aiPace.minCooldownMs / 1000) * 10) / 10}
+                    onChange={(e) => setAiPace({ ...aiPace, minCooldownMs: Math.round(Number(e.target.value || 0) * 1000) })}
+                    className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Max / Minute</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={aiPace.maxRepliesPerMinute}
+                    onChange={(e) => setAiPace({ ...aiPace, maxRepliesPerMinute: Number(e.target.value) || 6 })}
+                    className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Max / Hour</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={500}
+                    value={aiPace.maxRepliesPerHour}
+                    onChange={(e) => setAiPace({ ...aiPace, maxRepliesPerHour: Number(e.target.value) || 35 })}
+                    className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Loop Breaker (10m)</label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={60}
+                    value={aiPace.maxConsecutiveReplies}
+                    onChange={(e) => setAiPace({ ...aiPace, maxConsecutiveReplies: Number(e.target.value) || 10 })}
+                    className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Pause Duration (min)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    value={aiPace.pauseMinutes}
+                    onChange={(e) => setAiPace({ ...aiPace, pauseMinutes: Number(e.target.value) || 10 })}
+                    className="glass-input min-h-[38px] w-full rounded-xl px-3 font-mono text-white"
+                  />
+                </div>
+              </div>
+            </section>
+
             <section className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
               <h3 className="font-display text-sm font-semibold text-white">OpenRouter Key Pool ({keys.length})</h3>
               <form onSubmit={handleImportKeys} className="flex flex-col gap-2 sm:flex-row">
@@ -1261,6 +1762,123 @@ export default function AdminDashboard({
           </div>
         )}
 
+        {/* LIPWA M-PESA STK PUSH */}
+        {tab === 'lipwa' && (
+          <section className="surface-card-accent space-y-5 rounded-2xl p-4 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="flex items-center gap-2 font-display text-base font-semibold text-white">
+                  <CreditCard className="h-4 w-4 text-[#34D399]" /> Lipwa M-Pesa STK Push
+                </h2>
+                <p className="mt-0.5 text-xs text-zinc-300">
+                  Direct M-Pesa checkout using live 80-second transaction polling — no webhook setup required.
+                </p>
+              </div>
+              <span
+                className={`rounded-lg border px-2.5 py-1 font-mono text-[10px] font-semibold uppercase ${
+                  lipwaCfg.enabled
+                    ? 'border-[#10B981]/45 bg-[#10B981]/15 text-[#34D399]'
+                    : 'border-white/15 bg-[#0D121A] text-zinc-400'
+                }`}
+              >
+                {lipwaCfg.enabled ? 'Active' : lipwaCfg.configured ? 'Disabled' : 'Not Configured'}
+              </span>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2 text-xs">
+              <div className="rounded-xl border border-white/10 bg-[#0D121A] px-3.5 py-2.5">
+                <p className="font-mono text-[10px] uppercase text-zinc-500">API Base URL (Fixed)</p>
+                <p className="mt-0.5 font-mono text-zinc-200">{lipwaCfg.baseUrl}</p>
+              </div>
+              <div className="rounded-xl border border-white/10 bg-[#0D121A] px-3.5 py-2.5">
+                <p className="font-mono text-[10px] uppercase text-zinc-500">Origin / Referer (Fixed)</p>
+                <p className="mt-0.5 font-mono text-zinc-200">{lipwaCfg.originUrl}</p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSaveLipwa} className="space-y-4 text-xs">
+              <label className="flex min-h-[44px] cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-[#0D121A] px-3.5">
+                <span>Enable M-Pesa STK Push Checkout for Customers</span>
+                <input
+                  type="checkbox"
+                  checked={lipwaCfg.enabled}
+                  onChange={(e) => setLipwaCfg({ ...lipwaCfg, enabled: e.target.checked })}
+                  className="h-4 w-4 accent-[#10B981]"
+                />
+              </label>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-zinc-400">Lipwa Account Email</label>
+                  <input
+                    type="email"
+                    required
+                    placeholder="merchant@example.com"
+                    value={lipwaCfg.email}
+                    onChange={(e) => setLipwaCfg({ ...lipwaCfg, email: e.target.value })}
+                    className="glass-input min-h-[40px] w-full rounded-xl px-3 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Lipwa Channel ID</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="CH_XXXXXXXX"
+                    value={lipwaCfg.channelId}
+                    onChange={(e) => setLipwaCfg({ ...lipwaCfg, channelId: e.target.value })}
+                    className="glass-input min-h-[40px] w-full rounded-xl px-3 font-mono text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-zinc-400">
+                  Lipwa Password {lipwaCfg.hasPassword ? '(saved encrypted)' : ''}
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder={lipwaCfg.hasPassword ? 'Leave blank to keep saved password' : 'Enter Lipwa password'}
+                  value={lipwaPasswordInput}
+                  onChange={(e) => setLipwaPasswordInput(e.target.value)}
+                  className="glass-input min-h-[40px] w-full rounded-xl px-3 text-white"
+                />
+              </div>
+
+              {lipwaTestMsg && (
+                <p
+                  className={`rounded-xl border px-3 py-2 text-xs ${
+                    lipwaTestMsg.ok
+                      ? 'border-[#10B981]/35 bg-[#10B981]/10 text-[#34D399]'
+                      : 'border-red-900/50 bg-red-950/30 text-red-300'
+                  }`}
+                >
+                  {lipwaTestMsg.message}
+                </p>
+              )}
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  disabled={busyLipwa}
+                  className="neon-glow-btn min-h-[40px] rounded-xl bg-[#10B981] px-4 font-semibold text-[#04120B] disabled:opacity-50"
+                >
+                  {busyLipwa ? 'Saving…' : 'Save Lipwa Settings'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyLipwa}
+                  onClick={() => void handleTestLipwa()}
+                  className="min-h-[40px] rounded-xl border border-[#38BDF8]/40 bg-[#0D121A] px-4 font-medium text-[#38BDF8] disabled:opacity-50"
+                >
+                  Test Lipwa Login
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
+
         {/* FEATURE FLAGS */}
         {tab === 'features' && (
           <section className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
@@ -1337,6 +1955,221 @@ export default function AdminDashboard({
             onPingFleet={handlePingFleet}
           />
         )}
+
+        {/* REAL-TIME MONITORING */}
+        {tab === 'monitoring' && (
+          <section className="space-y-4">
+            <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl p-4 sm:p-5">
+              <div>
+                <h2 className="font-display text-base font-semibold text-white">Live Worker &amp; AI Monitoring</h2>
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Real database and scheduler telemetry from the last 24 hours.
+                  {monitoring?.capturedAt ? ` Updated ${new Date(monitoring.capturedAt).toLocaleTimeString()}.` : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void loadTabData('monitoring')}
+                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-white/15 px-3 text-xs text-zinc-200 hover:bg-white/5"
+              >
+                <RefreshCw className="h-3.5 w-3.5" /> Refresh
+              </button>
+            </div>
+
+            {monitoring ? (
+              <>
+                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="surface-card rounded-2xl p-4">
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-400">Connected Accounts</p>
+                    <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-emerald-400">
+                      {monitoring.worker.connectedAccounts}
+                      <span className="ml-1.5 text-xs font-normal text-zinc-500">
+                        / {monitoring.worker.maxConcurrentAccounts} target
+                      </span>
+                    </p>
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      DB: {monitoring.accounts.connected} live · {monitoring.accounts.reconnecting} syncing · {monitoring.accounts.disconnected} offline
+                    </p>
+                  </div>
+                  <div className="surface-card rounded-2xl p-4">
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-400">Active AI / Queues</p>
+                    <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
+                      {monitoring.worker.activeAiRequests}
+                      <span className="ml-1.5 text-xs font-normal text-zinc-500">in-flight</span>
+                    </p>
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Pending msgs: {monitoring.worker.scheduler.pendingTasks} · Active workers: {monitoring.worker.scheduler.activeGlobal}/{monitoring.worker.scheduler.maxGlobalConcurrency}
+                    </p>
+                  </div>
+                  <div className="surface-card rounded-2xl p-4">
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-400">AI Requests (24h)</p>
+                    <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
+                      {monitoring.ai24h.totalRequests.toLocaleString()}
+                    </p>
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      <span className={monitoring.ai24h.failedRequests > 0 ? 'text-red-400' : 'text-zinc-400'}>
+                        {monitoring.ai24h.failedRequests} failed
+                      </span>{' '}
+                      · {monitoring.ai24h.cachedRequests} cached · avg {monitoring.ai24h.avgLatencyMs}ms
+                    </p>
+                  </div>
+                  <div className="surface-card rounded-2xl p-4">
+                    <p className="text-[11px] uppercase tracking-wider text-zinc-400">Tokens &amp; Est. Cost (24h)</p>
+                    <p className="mt-1 font-mono text-2xl font-semibold tabular-nums text-white">
+                      ${monitoring.ai24h.estimatedCostUsd.toFixed(4)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      In: {monitoring.ai24h.promptTokens.toLocaleString()} · Out: {monitoring.ai24h.completionTokens.toLocaleString()}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="surface-card space-y-3 rounded-2xl p-4 sm:p-5">
+                  <h3 className="font-display text-sm font-semibold text-white">Model Usage Distribution (24h)</h3>
+                  {monitoring.modelDistribution.length === 0 ? (
+                    <p className="py-4 text-xs text-zinc-500">No AI requests recorded in the last 24 hours.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[600px] text-left text-xs">
+                        <thead className="border-b border-white/10 text-[11px] uppercase text-zinc-500">
+                          <tr>
+                            <th className="pb-2 pr-3 font-medium">Model</th>
+                            <th className="pb-2 px-2 font-medium text-right">Requests</th>
+                            <th className="pb-2 px-2 font-medium text-right">Failed</th>
+                            <th className="pb-2 px-2 font-medium text-right">Tokens (In/Out)</th>
+                            <th className="pb-2 px-2 font-medium text-right">Avg Latency</th>
+                            <th className="pb-2 pl-2 font-medium text-right">Est. Cost</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5">
+                          {monitoring.modelDistribution.map((m) => (
+                            <tr key={m.modelId} className="text-zinc-200">
+                              <td className="py-2 pr-3 font-mono text-[11px]">{m.modelId}</td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums">{m.requests.toLocaleString()}</td>
+                              <td className={`py-2 px-2 text-right font-mono tabular-nums ${m.failed > 0 ? 'text-red-400' : 'text-zinc-500'}`}>
+                                {m.failed}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums text-zinc-400">
+                                {m.promptTokens.toLocaleString()} / {m.completionTokens.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums text-zinc-400">{m.avgLatencyMs}ms</td>
+                              <td className="py-2 pl-2 text-right font-mono tabular-nums">${m.estimatedCostUsd.toFixed(4)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                <div className="surface-card space-y-3 rounded-2xl p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-semibold text-white">Per-Account Usage &amp; Daily AI Limits</h3>
+                    <span className="text-[11px] text-zinc-500">Leave blank to use the global per-user daily cap</span>
+                  </div>
+                  {monitoring.accountUsage.length === 0 ? (
+                    <p className="py-4 text-xs text-zinc-500">No accounts found.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[680px] text-left text-xs">
+                        <thead className="border-b border-white/10 text-[11px] uppercase text-zinc-500">
+                          <tr>
+                            <th className="pb-2 pr-3 font-medium">Account</th>
+                            <th className="pb-2 px-2 font-medium">Status</th>
+                            <th className="pb-2 px-2 font-medium">Welcome</th>
+                            <th className="pb-2 px-2 font-medium text-right">Req (24h)</th>
+                            <th className="pb-2 px-2 font-medium text-right">Tokens (24h)</th>
+                            <th className="pb-2 px-2 font-medium text-right">Cost (24h)</th>
+                            <th className="pb-2 pl-3 font-medium text-right">Daily AI Limit</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5">
+                          {monitoring.accountUsage.map((a) => (
+                            <tr key={a.userId} className="text-zinc-200">
+                              <td className="py-2 pr-3 font-medium text-white">{a.fullName}</td>
+                              <td className="py-2 px-2">
+                                <span
+                                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                    a.waStatus === 'connected'
+                                      ? 'bg-emerald-500/15 text-emerald-300'
+                                      : 'bg-zinc-700/40 text-zinc-400'
+                                  }`}
+                                >
+                                  {a.waStatus}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2 text-[11px] text-zinc-400">
+                                {a.welcomeSentAt ? 'Sent' : 'Pending'}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums">
+                                {a.requests24h}
+                                {a.failed24h > 0 && <span className="ml-1 text-red-400">({a.failed24h})</span>}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums text-zinc-400">
+                                {a.tokens24h.toLocaleString()}
+                              </td>
+                              <td className="py-2 px-2 text-right font-mono tabular-nums text-zinc-400">
+                                ${a.costUsd24h.toFixed(4)}
+                              </td>
+                              <td className="py-2 pl-3 text-right">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={100000}
+                                    placeholder="Global"
+                                    value={limitDrafts[a.userId] ?? ''}
+                                    onChange={(e) =>
+                                      setLimitDrafts((prev) => ({ ...prev, [a.userId]: e.target.value }))
+                                    }
+                                    className="w-20 rounded-lg border border-white/15 bg-[#0D121A] px-2 py-1 text-right font-mono text-xs text-white focus:border-emerald-500/60 focus:outline-none"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingLimitUserId === a.userId}
+                                    onClick={async () => {
+                                      setSavingLimitUserId(a.userId);
+                                      setNotice('');
+                                      setError('');
+                                      try {
+                                        const raw = (limitDrafts[a.userId] ?? '').trim();
+                                        const dailyLimit = raw === '' ? null : Number(raw);
+                                        await apiFetch('/api/admin/monitoring/account-limit', {
+                                          method: 'POST',
+                                          body: JSON.stringify({ userId: a.userId, dailyLimit }),
+                                        });
+                                        setNotice(`Updated daily AI limit for ${a.fullName}.`);
+                                        await loadTabData('monitoring');
+                                      } catch (err) {
+                                        setError(err instanceof Error ? err.message : 'Failed to save limit.');
+                                      } finally {
+                                        setSavingLimitUserId(null);
+                                      }
+                                    }}
+                                    className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                                  >
+                                    {savingLimitUserId === a.userId ? '...' : 'Save'}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="surface-card flex items-center justify-center rounded-2xl py-12 text-xs text-zinc-400">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Loading live telemetry...
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* PLANS, PRICES & SUBSCRIPTIONS */}
+        {tab === 'plans' && <AdminBillingPanel />}
 
         {/* EMBED HTML IFRAME GENERATOR */}
         {tab === 'embed' && <EmbedHtmlCard />}

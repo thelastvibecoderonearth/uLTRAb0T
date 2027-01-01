@@ -2296,18 +2296,29 @@ export async function evaluateAiBudgetGate(
 
   if (params.userId) {
     const userUsed = rollup.byUserToday[params.userId];
-    if (cfg.perUserDailyRequestCap > 0 && (userUsed?.requests ?? 0) >= cfg.perUserDailyRequestCap) {
+    let effectiveUserDailyCap = cfg.perUserDailyRequestCap;
+    const customLimitRow = await pool
+      .query<{ daily_ai_limit: number | null }>(
+        `SELECT daily_ai_limit FROM bot_user_settings WHERE user_id = $1 LIMIT 1`,
+        [params.userId]
+      )
+      .catch(() => ({ rows: [] as Array<{ daily_ai_limit: number | null }> }));
+    const customLimit = customLimitRow.rows[0]?.daily_ai_limit;
+    if (typeof customLimit === 'number' && Number.isFinite(customLimit) && customLimit > 0) {
+      effectiveUserDailyCap = Math.floor(customLimit);
+    }
+    if (effectiveUserDailyCap > 0 && (userUsed?.requests ?? 0) >= effectiveUserDailyCap) {
       await emitBudgetAlert(pool, {
         alertType: 'user_daily_cap',
         severity: 'warning',
         feature: params.feature,
         userId: params.userId,
-        message: `User ${params.userId.slice(0, 8)} reached daily AI request limit (${userUsed?.requests}/${cfg.perUserDailyRequestCap}).`,
+        message: `User ${params.userId.slice(0, 8)} reached daily AI request limit (${userUsed?.requests}/${effectiveUserDailyCap}).`,
       });
       return {
         allowed: false,
         code: 'USER_DAILY_REQ_CAP',
-        reason: `Per-user daily AI request cap reached (${cfg.perUserDailyRequestCap}).`,
+        reason: `Per-user daily AI request cap reached (${effectiveUserDailyCap}).`,
         config: cfg,
       };
     }

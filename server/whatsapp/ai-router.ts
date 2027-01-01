@@ -22,6 +22,12 @@ import { getUserBotSettings } from './user-settings.js';
 import { publishWorkerEvent } from './ws-hub.js';
 import { getGlobalFeatureFlags } from './feature-flags.js';
 import {
+  extractUsefulAccountMemories,
+  formatRelevantMemoriesBlock,
+  retrieveRelevantAccountMemories,
+  upsertAccountMemories,
+} from './account-memory.js';
+import {
   estimateModelUsdCost,
   evaluateAiBudgetGate,
   getAiControlConfig,
@@ -3129,7 +3135,7 @@ export async function generateClientAiReply(
         ? 8
         : Math.min(16, Math.max(cfg.max_history_messages || 12, 10));
 
-  const [knowledgeContext, histRes, ownerVoiceSamples, publicAppUrl] = await Promise.all([
+  const [knowledgeContext, histRes, ownerVoiceSamples, publicAppUrl, relevantMemories] = await Promise.all([
     loadRelevantKnowledge(pool, params.userId, raw),
     pool.query<{ direction: string; content: string }>(
       `SELECT direction, content
@@ -3148,6 +3154,14 @@ export async function generateClientAiReply(
       ? Promise.resolve([] as string[])
       : fetchOwnerVoiceSamples(pool, params.userId),
     resolvePublicAppUrl(pool),
+    !isGroup && behaviorCfg.memoryLearningEnabled
+      ? retrieveRelevantAccountMemories(pool, {
+          userId: params.userId,
+          remoteJid: params.remoteJid,
+          query: raw,
+          limit: earlyComplexity === 'simple_greeting' ? 3 : 6,
+        })
+      : Promise.resolve([]),
   ]);
 
   const rawHistory = histRes.rows
@@ -3245,7 +3259,28 @@ export async function generateClientAiReply(
     isGroup,
     contactFlirtOverride: globalFlags.flirtFeatureEnabled ? contactProfile?.flirtOverride ?? null : 'off',
   });
-  const memoryBlock = buildContactMemoryBlock(firstMessageRead.immediateProfile, emotionAnalysis, behaviorCfg);
+  // Save useful isolated memories non-blocking (skips sensitive secrets/OTPs/cards automatically)
+  if (!isGroup && !isRecapCommand && behaviorCfg.memoryLearningEnabled) {
+    const candidates = extractUsefulAccountMemories({
+      messageText: raw,
+      likes: firstMessageRead.heuristic.likes,
+      dislikes: firstMessageRead.heuristic.dislikes,
+      facts: firstMessageRead.heuristic.facts,
+      styleSummary: firstMessageRead.heuristic.styleSummary,
+    });
+    if (candidates.length > 0) {
+      void upsertAccountMemories(pool, {
+        userId: params.userId,
+        accountSessionId: params.sessionId,
+        remoteJid: params.remoteJid,
+        candidates,
+      }).catch(() => {});
+    }
+  }
+
+  const baseMemoryBlock = buildContactMemoryBlock(firstMessageRead.immediateProfile, emotionAnalysis, behaviorCfg);
+  const isolatedMemoryBlock = formatRelevantMemoriesBlock(relevantMemories);
+  const memoryBlock = [baseMemoryBlock, isolatedMemoryBlock].filter(Boolean).join('\n');
 
   const ownerAvailabilityLine = (() => {
     const st = params.ownerStatus;

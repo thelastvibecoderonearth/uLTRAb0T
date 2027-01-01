@@ -238,7 +238,7 @@ if (dbUrl) {
     const isLocalDatabase = dbHost === 'localhost' || dbHost === '127.0.0.1';
     const realPool = new Pool({
       connectionString: dbUrl,
-      max: Number(cleanEnv('PG_POOL_MAX')) || 20,
+      max: Math.max(10, Number(cleanEnv('PG_POOL_MAX')) || 25),
       connectionTimeoutMillis: 15_000,
       idleTimeoutMillis: 30_000,
       keepAlive: true,

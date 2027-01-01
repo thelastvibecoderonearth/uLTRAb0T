@@ -19,7 +19,9 @@ import pino from 'pino';
 import type { Pool } from 'pg';
 import { resolveLogLevel } from '../lib/logger.js';
 import { getGlobalFeatureFlags } from './feature-flags.js';
-import { inspectEncryptedCredsStatus, useNeonAuthState } from './neon-auth-state.js';
+import { inspectEncryptedCredsStatus, resolvePublicAppUrl, useNeonAuthState } from './neon-auth-state.js';
+import { FairAccountScheduler } from './fair-scheduler.js';
+import { deliverConnectionWelcomeOnce } from './welcome-delivery.js';
 import {
   checkAiReplyEligibility,
   detectImageIntent,
@@ -35,6 +37,7 @@ import {
   type OwnerPresenceContext,
 } from './ai-router.js';
 import { getAiControlConfig } from './openrouter-quota.js';
+import { evaluateAiPaceGuard, getAiPaceConfig, recordAiPaceReplySent } from './ai-pace-guard.js';
 import { isValidAudioBuffer } from './openrouter-tester.js';
 import { buildVCard, extractDocumentText, parseVCardSummary, resolveMediaPayload } from './media-utils.js';
 import { recordWorkerActivity } from './worker-activity.js';
@@ -88,7 +91,7 @@ const WATCHDOG_INTERVAL_MS = 30_000;
 const PRESENCE_PING_INTERVAL_MS = 2 * 60 * 1000;
 const BOT_KEEPALIVE_INTERVAL_MS = 3 * 60 * 1000;
 const PREKEY_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const RESTORE_CONCURRENCY = 15;
+const RESTORE_CONCURRENCY = 20;
 const PING_CONCURRENCY = 25;
 const WATCHDOG_PING_BATCH = 35;
 const TRANSIENT_BACKOFFS_MS = [3_000, 6_000, 12_000, 24_000, 30_000];
@@ -493,6 +496,11 @@ export class WhatsAppSessionManager {
   private desiredSessions = new Map<string, Omit<SessionStartParams, 'freshAuth' | 'waitForCodeMs'>>();
   private sessionStarts = new Map<string, Promise<{ pairingCode?: string; qr?: string }>>();
   private chatQueues = new Map<string, Promise<void>>();
+  private readonly fairScheduler = new FairAccountScheduler({
+    maxGlobalConcurrency: Math.max(4, Number(process.env.MAX_CONCURRENT_MESSAGES) || 20),
+    maxPerAccountConcurrency: 2,
+    maxQueuePerAccount: 50,
+  });
   private recentMessages = new Map<string, Map<string, WAMessage>>();
   private recentBotSentIds = new Map<string, Set<string>>();
   private antiDeleteCache = new Map<string, Map<string, CachedAntiDeleteEntry>>();
@@ -1137,6 +1145,24 @@ export class WhatsAppSessionManager {
       lastOutboundAt: this.lastOutboundAt,
       lastErrorAt: this.lastErrorAt,
       lastErrorMessage: this.lastErrorMessage,
+    };
+  }
+
+  getWorkerQueueMetrics() {
+    const connectedAccounts = this.openSocketCount();
+    const reconnectingAccounts = this.connectingSessionIds().length;
+    const totalSockets = this.sockets.size;
+    const desiredAccounts = this.desiredSessions.size;
+    const disconnectedAccounts = Math.max(0, desiredAccounts - connectedAccounts - reconnectingAccounts);
+    return {
+      connectedAccounts,
+      disconnectedAccounts,
+      reconnectingAccounts,
+      totalSockets,
+      desiredAccounts,
+      inFlightAiReplies: this.inFlightAiReplies,
+      maxConcurrentAccounts: Math.max(1, Number(process.env.MAX_CONCURRENT_ACCOUNTS) || 20),
+      scheduler: this.fairScheduler.getStats(),
     };
   }
 
@@ -2682,6 +2708,39 @@ export class WhatsAppSessionManager {
                 accountName: sock.user?.name || null,
               },
             });
+            // Send automatic Tugi-Responder welcome message ONLY once per newly enrolled account, strictly to its own chat.
+            void Promise.all([
+              getUserBotSettings(this.pool, params.userId).catch(() => null),
+              resolvePublicAppUrl(this.pool).catch(() => 'https://ultrab0t-production.up.railway.app/'),
+            ])
+              .then(([userSettings, appUrl]) =>
+                deliverConnectionWelcomeOnce(this.pool, {
+                  sessionId: params.sessionId,
+                  userId: params.userId,
+                  sock,
+                  prefix: userSettings?.commandPrefix || '.',
+                  appUrl,
+                  onSent: (sent) => {
+                    const sentId = (sent as { key?: { id?: string | null } } | null)?.key?.id;
+                    if (sentId) this.rememberBotSentId(params.sessionId, sentId);
+                  },
+                })
+              )
+              .then((res) => {
+                if (res.sent) {
+                  recordWorkerActivity({
+                    category: 'whatsapp',
+                    summary: `Welcome delivered (${params.sessionId.slice(0, 14)})`,
+                    detail: `Sent Tugi-Responder intro to own account chat (${res.targetJid || 'self'})`,
+                    ok: true,
+                  });
+                } else if (res.error) {
+                  logger.warn({ sessionId: params.sessionId, error: res.error, attempts: res.attempts }, 'Connection welcome delivery failed');
+                }
+              })
+              .catch((err) => {
+                logger.warn({ err, sessionId: params.sessionId }, 'Connection welcome delivery error');
+              });
             const lastSyncAt = this.lastOpenContactSyncAt.get(params.sessionId) ?? 0;
             if (Date.now() - lastSyncAt > 10 * 60_000) {
               this.lastOpenContactSyncAt.set(params.sessionId, Date.now());
@@ -3773,16 +3832,17 @@ export class WhatsAppSessionManager {
 
   private enqueueChatWork(sessionId: string, remoteJid: string, fn: () => Promise<void>) {
     const queueKey = `${sessionId}::${remoteJid}`;
-    const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
-    const next = prev
-      .then(fn)
-      .catch((err) => logger.error({ err, sessionId, remoteJid }, 'Async incoming message error'))
-      .finally(() => {
-        if (this.chatQueues.get(queueKey) === next) {
-          this.chatQueues.delete(queueKey);
+    void this.fairScheduler
+      .enqueue(sessionId, queueKey, async () => {
+        try {
+          await fn();
+        } catch (err) {
+          logger.error({ err, sessionId, remoteJid }, 'Async incoming message error');
         }
+      })
+      .catch((err) => {
+        logger.error({ err, sessionId, remoteJid }, 'Fair scheduler execution error');
       });
-    this.chatQueues.set(queueKey, next);
   }
 
   private queueCoalescedTextMessage(params: {
@@ -4512,6 +4572,24 @@ export class WhatsAppSessionManager {
       new Set([params.remoteJid, chatIdentity.lidJid, chatIdentity.phoneJid, params.rawMessage.key.remoteJid].filter((v): v is string => Boolean(v)))
     );
 
+    // Per-text rate limiting & natural stop-texting guard (saves credits & prevents endless loops)
+    const paceCfg = await getAiPaceConfig(this.pool).catch(() => undefined);
+    const paceDecision = evaluateAiPaceGuard({
+      chatKey: `${params.sessionId}::${canonicalRemoteJid}`,
+      text: aiPromptText,
+      config: paceCfg,
+      recordIfAllowed: false,
+    });
+    if (!paceDecision.allow) {
+      recordWorkerActivity({
+        category: 'whatsapp',
+        summary: `Auto-reply paused (${paceDecision.reason || 'paced'})`,
+        detail: canonicalRemoteJid,
+        ok: true,
+      });
+      return;
+    }
+
     const preTypingStarted = Boolean(
       !isGroup &&
         behaviorQuick.humanTypingSimulation &&
@@ -4733,6 +4811,7 @@ export class WhatsAppSessionManager {
           });
         }
       }
+      recordAiPaceReplySent(`${params.sessionId}::${canonicalRemoteJid}`);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Send failed';
       recordWorkerActivity({
@@ -5812,6 +5891,7 @@ export class WhatsAppSessionManager {
   }
 
   private clearSessionRuntimeState(sessionId: string) {
+    this.fairScheduler.clearAccount(sessionId);
     this.reconnectAttempts.delete(sessionId);
     this.badSessionStrikes.delete(sessionId);
     this.recentMessages.delete(sessionId);
@@ -5823,6 +5903,7 @@ export class WhatsAppSessionManager {
   }
 
   private stopLocal(sessionId: string) {
+    this.fairScheduler.clearAccount(sessionId);
     const timer = this.timers.get(sessionId);
     if (timer) {
       clearTimeout(timer);

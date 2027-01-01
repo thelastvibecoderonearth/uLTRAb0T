@@ -255,6 +255,44 @@ export default function CustomerDashboard({
   const [pwNotice, setPwNotice] = useState('');
   const [pwError, setPwError] = useState('');
 
+  // Billing & Lipwa M-Pesa STK Push state
+  const [lipwaEnabled, setLipwaEnabled] = useState(false);
+  const [activeSub, setActiveSub] = useState<{
+    planId: string;
+    planName: string;
+    priceKes: number;
+    durationDays: number;
+    monthlyMessageLimit: number;
+    status: string;
+    daysRemaining?: number;
+    currentPeriodEnd: string | null;
+  } | null>(null);
+  const [subState, setSubState] = useState<{
+    effectiveStatus: 'active' | 'deactivated' | 'expired' | 'none';
+    status: string;
+    planId: string;
+    planName: string;
+    priceKes: number;
+    daysRemaining: number;
+    currentPeriodEnd: string | null;
+  } | null>(null);
+  const [checkoutPlan, setCheckoutPlan] = useState<PlanItem | null>(null);
+  const [mpesaPhone, setMpesaPhone] = useState('');
+  const [stkBusy, setStkBusy] = useState(false);
+  const [stkError, setStkError] = useState('');
+  const [stkState, setStkState] = useState<{
+    paymentId: string;
+    pushId: string;
+    amountKes: number;
+    phone: string;
+    startedAt: number;
+    verifyWindowMs: number;
+    status: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+    receiptNumber?: string | null;
+    planName: string;
+  } | null>(null);
+  const [stkClockMs, setStkClockMs] = useState(0);
+
   useEffect(() => {
     if (initialTabOverride && NAV_ITEMS.some((i) => i.key === initialTabOverride)) {
       setTab(initialTabOverride as CustomerTab);
@@ -289,6 +327,18 @@ export default function CustomerDashboard({
 
       if (kbRes.status === 'fulfilled') setDocs(kbRes.value.docs || []);
       if (plansRes.status === 'fulfilled') setPlans(plansRes.value.plans || []);
+
+      apiFetch<{
+        lipwaEnabled?: boolean;
+        subscription?: typeof activeSub;
+        subscriptionState?: typeof subState;
+      }>('/api/billing/subscription')
+        .then((b) => {
+          setLipwaEnabled(Boolean(b.lipwaEnabled));
+          setActiveSub(b.subscription ?? null);
+          setSubState(b.subscriptionState ?? null);
+        })
+        .catch(() => {});
 
       setDbWarning(warned);
     } finally {
@@ -325,10 +375,104 @@ export default function CustomerDashboard({
     void loadCoreData();
   }, [loadCoreData]);
 
+  const loadBilling = useCallback(async () => {
+    try {
+      const [b, p] = await Promise.allSettled([
+        apiFetch<{
+          lipwaEnabled?: boolean;
+          subscription?: typeof activeSub;
+          subscriptionState?: typeof subState;
+        }>('/api/billing/subscription'),
+        apiFetch<{ plans: PlanItem[] }>('/api/plans'),
+      ]);
+      if (b.status === 'fulfilled') {
+        setLipwaEnabled(Boolean(b.value.lipwaEnabled));
+        setActiveSub(b.value.subscription ?? null);
+        setSubState(b.value.subscriptionState ?? null);
+      }
+      if (p.status === 'fulfilled' && Array.isArray(p.value.plans)) {
+        setPlans(p.value.plans);
+      }
+    } catch {
+      // ignore transient billing refresh failures
+    }
+  }, []);
+
   useEffect(() => {
     if (tab === 'contacts' || tab === 'overview') void loadContactsAndPdfs();
     if (tab === 'automation') void loadAutomationData();
-  }, [tab, loadContactsAndPdfs, loadAutomationData]);
+    if (tab === 'billing') void loadBilling();
+  }, [tab, loadContactsAndPdfs, loadAutomationData, loadBilling]);
+
+  useEffect(() => {
+    if (!stkState || stkState.status !== 'PENDING') return;
+    setStkClockMs(Date.now());
+    const tick = window.setInterval(() => setStkClockMs(Date.now()), 250);
+    const poll = window.setInterval(() => {
+      apiFetch<{
+        ok: boolean;
+        status?: 'PENDING' | 'PAID' | 'FAILED' | 'EXPIRED';
+        receiptNumber?: string | null;
+      }>(`/api/billing/lipwa/status/${encodeURIComponent(stkState.paymentId)}`)
+        .then((res) => {
+          if (!res.ok || !res.status || res.status === 'PENDING') return;
+          setStkState((prev) =>
+            prev && prev.paymentId === stkState.paymentId
+              ? { ...prev, status: res.status!, receiptNumber: res.receiptNumber ?? prev.receiptNumber }
+              : prev
+          );
+          if (res.status === 'PAID') {
+            void loadBilling();
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => {
+      window.clearInterval(tick);
+      window.clearInterval(poll);
+    };
+  }, [stkState, loadBilling]);
+
+  async function handleStartLipwaStk(e: React.FormEvent) {
+    e.preventDefault();
+    if (!checkoutPlan) return;
+    setStkBusy(true);
+    setStkError('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        paymentId?: string;
+        pushId?: string;
+        amountKes?: number;
+        phone?: string;
+        startedAt?: number;
+        verifyWindowMs?: number;
+        error?: string;
+      }>('/api/billing/lipwa/stkpush', {
+        method: 'POST',
+        body: JSON.stringify({ planId: checkoutPlan.id, phone: mpesaPhone.trim() }),
+      });
+      if (!res.ok || !res.paymentId) {
+        setStkError(res.error || 'Unable to send M-Pesa prompt.');
+        return;
+      }
+      setStkClockMs(Date.now());
+      setStkState({
+        paymentId: res.paymentId,
+        pushId: res.pushId || '',
+        amountKes: res.amountKes || checkoutPlan.priceKes,
+        phone: res.phone || mpesaPhone.trim(),
+        startedAt: res.startedAt || Date.now(),
+        verifyWindowMs: res.verifyWindowMs || 80_000,
+        status: 'PENDING',
+        planName: checkoutPlan.name,
+      });
+    } catch (err) {
+      setStkError(err instanceof Error ? err.message : 'Unable to send M-Pesa prompt.');
+    } finally {
+      setStkBusy(false);
+    }
+  }
 
   const filteredContacts = useMemo(() => {
     const q = contactSearch.trim().toLowerCase();
@@ -1770,37 +1914,182 @@ export default function CustomerDashboard({
           {/* BILLING */}
           {tab === 'billing' && (
             <section className="space-y-4">
-              <div className="surface-card-accent rounded-2xl p-5">
-                <p className="font-mono text-[11px] uppercase text-[#34D399]">Active Plan</p>
-                <h2 className="mt-1 font-display text-xl font-semibold text-white">Free Starter — KES 0</h2>
+              <div
+                className={`rounded-2xl p-5 ${
+                  subState?.effectiveStatus === 'deactivated'
+                    ? 'surface-card border border-red-900/60 bg-red-950/20'
+                    : subState?.effectiveStatus === 'expired'
+                      ? 'surface-card border border-amber-700/50 bg-amber-950/15'
+                      : 'surface-card-accent'
+                }`}
+              >
+                <p
+                  className={`font-mono text-[11px] uppercase ${
+                    subState?.effectiveStatus === 'deactivated'
+                      ? 'text-red-400'
+                      : subState?.effectiveStatus === 'expired'
+                        ? 'text-amber-300'
+                        : 'text-[#34D399]'
+                  }`}
+                >
+                  {subState?.effectiveStatus === 'deactivated'
+                    ? 'Subscription Deactivated'
+                    : subState?.effectiveStatus === 'expired'
+                      ? 'Subscription Expired'
+                      : 'Active Plan'}
+                </p>
+                <h2 className="mt-1 font-display text-xl font-semibold text-white">
+                  {activeSub
+                    ? `${activeSub.planName} — KES ${activeSub.priceKes.toLocaleString()}`
+                    : subState && subState.effectiveStatus !== 'none'
+                      ? `${subState.planName} — KES ${subState.priceKes.toLocaleString()}`
+                      : 'Free Starter — KES 0'}
+                </h2>
                 <p className="mt-1 text-xs text-zinc-300">
-                  Includes 24/7 Railway cloud hosting and verified $0 text-only OpenRouter routing so no AI credits are wasted.
+                  {subState?.effectiveStatus === 'deactivated'
+                    ? 'Your subscription has been deactivated by an administrator. Renew below or contact support to reactivate.'
+                    : subState?.effectiveStatus === 'expired'
+                      ? `Your plan expired${subState.currentPeriodEnd ? ` on ${new Date(subState.currentPeriodEnd).toLocaleDateString()}` : ''}. Choose a plan below to renew instantly via M-Pesa.`
+                      : activeSub?.currentPeriodEnd
+                        ? `Active until ${new Date(activeSub.currentPeriodEnd).toLocaleDateString()} (${activeSub.daysRemaining ?? subState?.daysRemaining ?? 0} days left) · ${activeSub.monthlyMessageLimit.toLocaleString()} messages / ${activeSub.durationDays}d.`
+                        : 'Includes 24/7 Railway cloud hosting and verified $0 text-only OpenRouter routing so no AI credits are wasted.'}
                 </p>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                {plans.map((p) => (
-                  <div key={p.id} className="surface-card flex flex-col justify-between rounded-2xl p-4 text-xs">
-                    <div>
-                      <p className="font-display text-sm font-semibold text-white">{p.name}</p>
-                      <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#34D399]">
-                        {p.priceKes === 0 ? 'Free' : `KES ${p.priceKes.toLocaleString()}`}
-                      </p>
-                      <p className="mt-1.5 text-zinc-400">{p.description}</p>
-                      <p className="mt-2 font-mono text-[11px] text-zinc-300">
-                        {p.monthlyMessageLimit.toLocaleString()} msgs / {p.durationDays}d
-                      </p>
-                    </div>
-                    <a
-                      href={`https://wa.me/254746100508?text=${encodeURIComponent(`Hello Ultimate Bot, I would like to activate ${p.name}.`)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-4 inline-flex min-h-[38px] items-center justify-center rounded-xl border border-white/15 bg-[#0D121A] font-semibold text-zinc-200 hover:border-[#10B981] hover:text-[#34D399]"
+              {(checkoutPlan || stkState) && (
+                <div className="surface-card space-y-3 rounded-2xl border border-[#10B981]/35 p-4 sm:p-5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-semibold text-white">
+                      M-Pesa STK Push — {stkState?.planName || checkoutPlan?.name}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCheckoutPlan(null);
+                        setStkState(null);
+                        setStkError('');
+                      }}
+                      className="rounded-lg border border-white/15 px-2.5 py-1 text-[11px] text-zinc-300 hover:border-white/30"
                     >
-                      {p.priceKes === 0 ? 'Current Tier' : 'Request Upgrade'}
-                    </a>
+                      Close
+                    </button>
                   </div>
-                ))}
+
+                  {!stkState && checkoutPlan && (
+                    <form onSubmit={handleStartLipwaStk} className="flex flex-col gap-3 sm:flex-row sm:items-end">
+                      <div className="flex-1">
+                        <label className="mb-1 block text-zinc-400">
+                          M-Pesa Phone Number (Amount: KES {checkoutPlan.priceKes.toLocaleString()})
+                        </label>
+                        <input
+                          type="tel"
+                          required
+                          placeholder="07XXXXXXXX"
+                          value={mpesaPhone}
+                          onChange={(e) => setMpesaPhone(e.target.value)}
+                          className="glass-input min-h-[42px] w-full rounded-xl px-3 font-mono text-white"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={stkBusy}
+                        className="neon-glow-btn min-h-[42px] rounded-xl bg-[#10B981] px-5 font-semibold text-[#04120B] disabled:opacity-50"
+                      >
+                        {stkBusy ? 'Sending Prompt…' : 'Send M-Pesa Prompt'}
+                      </button>
+                    </form>
+                  )}
+
+                  {stkError && (
+                    <p className="rounded-xl border border-red-900/50 bg-red-950/30 px-3 py-2 text-red-300">
+                      {stkError}
+                    </p>
+                  )}
+
+                  {stkState && (() => {
+                    const elapsed = Math.max(0, (stkClockMs || Date.now()) - stkState.startedAt);
+                    const leftMs = Math.max(0, stkState.verifyWindowMs - elapsed);
+                    const pct = Math.min(100, Math.max(0, (leftMs / stkState.verifyWindowMs) * 100));
+                    const leftSec = Math.ceil(leftMs / 1000);
+                    return (
+                      <div className="space-y-2.5">
+                        {stkState.status === 'PENDING' && (
+                          <>
+                            <p className="text-zinc-200">
+                              Check your phone (<span className="font-mono">{stkState.phone}</span>) and enter your M-Pesa PIN for{' '}
+                              <span className="font-mono font-semibold text-[#34D399]">KES {stkState.amountKes.toLocaleString()}</span>.
+                            </p>
+                            <div className="h-2.5 w-full overflow-hidden rounded-full bg-white/10">
+                              <div
+                                className="h-full bg-[#10B981] transition-[width] duration-200"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <p className="flex items-center justify-between font-mono text-[11px] text-zinc-400">
+                              <span>Verifying payment automatically…</span>
+                              <span className="tabular-nums text-[#34D399]">{leftSec}s left</span>
+                            </p>
+                          </>
+                        )}
+                        {stkState.status === 'PAID' && (
+                          <div className="rounded-xl border border-[#10B981]/40 bg-[#10B981]/10 p-3 text-[#34D399]">
+                            <p className="font-semibold">Payment confirmed — {stkState.planName} is now active.</p>
+                            {stkState.receiptNumber && (
+                              <p className="mt-1 font-mono text-[11px] text-white">Receipt: {stkState.receiptNumber}</p>
+                            )}
+                          </div>
+                        )}
+                        {(stkState.status === 'EXPIRED' || stkState.status === 'FAILED') && (
+                          <p className="rounded-xl border border-amber-500/35 bg-amber-950/25 p-3 text-amber-200">
+                            No confirmation received in time (cancelled or timed out). Close and try again when ready.
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
+
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                {plans.map((p) => {
+                  const isCurrent = activeSub ? activeSub.planId === p.id : p.priceKes === 0;
+                  return (
+                    <div key={p.id} className="surface-card flex flex-col justify-between rounded-2xl p-4 text-xs">
+                      <div>
+                        <p className="font-display text-sm font-semibold text-white">{p.name}</p>
+                        <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-[#34D399]">
+                          {p.priceKes === 0 ? 'Free' : `KES ${p.priceKes.toLocaleString()}`}
+                        </p>
+                        <p className="mt-1.5 text-zinc-400">{p.description}</p>
+                        <p className="mt-2 font-mono text-[11px] text-zinc-300">
+                          {p.monthlyMessageLimit.toLocaleString()} msgs / {p.durationDays}d
+                        </p>
+                      </div>
+                      {p.priceKes > 0 && lipwaEnabled ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCheckoutPlan(p);
+                            setStkState(null);
+                            setStkError('');
+                          }}
+                          className="neon-glow-btn mt-4 inline-flex min-h-[38px] items-center justify-center rounded-xl bg-[#10B981] font-semibold text-[#04120B]"
+                        >
+                          {isCurrent ? 'Renew with M-Pesa' : 'Pay with M-Pesa'}
+                        </button>
+                      ) : (
+                        <a
+                          href={`https://wa.me/254746100508?text=${encodeURIComponent(`Hello Ultimate Bot, I would like to activate ${p.name}.`)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="mt-4 inline-flex min-h-[38px] items-center justify-center rounded-xl border border-white/15 bg-[#0D121A] font-semibold text-zinc-200 hover:border-[#10B981] hover:text-[#34D399]"
+                        >
+                          {isCurrent ? 'Current Tier' : 'Request Upgrade'}
+                        </a>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </section>
           )}

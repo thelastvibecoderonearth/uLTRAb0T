@@ -1138,6 +1138,42 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
       await pool.query(`CREATE INDEX IF NOT EXISTS idx_wa_view_once_media_age ON whatsapp_view_once_items (captured_at ASC) WHERE media_data_b64 IS NOT NULL`).catch(() => {});
       await pool.query(`CREATE INDEX IF NOT EXISTS idx_wa_deleted_media_age ON whatsapp_deleted_messages (deleted_at ASC) WHERE media_data_b64 IS NOT NULL`).catch(() => {});
 
+      // Once-per-account connection welcome tracking (idempotent, never re-sends on restart/reconnect)
+      await pool.query(`ALTER TABLE bot_connections ADD COLUMN IF NOT EXISTS welcome_sent_at TIMESTAMPTZ`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_connections ADD COLUMN IF NOT EXISTS welcome_attempts INTEGER NOT NULL DEFAULT 0`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_connections ADD COLUMN IF NOT EXISTS welcome_last_error TEXT`).catch(() => {});
+      await pool.query(`ALTER TABLE bot_connections ADD COLUMN IF NOT EXISTS welcome_account_jid TEXT`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_bot_connections_status ON bot_connections (status, updated_at DESC)`).catch(() => {});
+
+      // Configurable per-account daily AI request limit for admin monitoring
+      await pool.query(`ALTER TABLE bot_user_settings ADD COLUMN IF NOT EXISTS daily_ai_limit INTEGER`).catch(() => {});
+
+      // Isolated per-account categorized personalized memory table
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS account_memories (
+          id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+          user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          account_session_id TEXT NOT NULL,
+          remote_jid TEXT NOT NULL,
+          category TEXT NOT NULL CHECK (category IN ('preferences', 'personal_context', 'conversation_context', 'communication_style')),
+          memory_key TEXT,
+          content TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          relevance REAL NOT NULL DEFAULT 0.6,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          UNIQUE (user_id, remote_jid, category, content_hash)
+        )
+      `).catch(() => {});
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_account_memories_lookup
+        ON account_memories (user_id, remote_jid, relevance DESC, updated_at DESC)
+      `).catch(() => {});
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_account_memories_session
+        ON account_memories (user_id, account_session_id, updated_at DESC)
+      `).catch(() => {});
+
       schemaEnsured = true;
     } catch (err) {
       logger.error({ err }, 'Failed ensuring platform schema tables in Neon');
