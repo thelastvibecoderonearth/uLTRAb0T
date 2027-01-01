@@ -480,6 +480,7 @@ type PendingTextBatch = {
 
 export class WhatsAppSessionManager {
   private sockets = new Map<string, WASocket>();
+  private sessionFlushers = new Map<string, () => Promise<void>>();
   private timers = new Map<string, NodeJS.Timeout>();
   private manualDisconnects = new Set<string>();
   private reconnectAttempts = new Map<string, number>();
@@ -2390,6 +2391,7 @@ export class WhatsAppSessionManager {
 
       this.authenticatedSessions.delete(params.sessionId);
       this.sockets.set(params.sessionId, sock);
+      this.sessionFlushers.set(params.sessionId, flushSaves);
       this.sessionStartedAt.set(params.sessionId, Date.now());
       try {
         const wsEmitter = (sock as unknown as { ws?: { on?: (ev: string, fn: (err: unknown) => void) => void } }).ws;
@@ -5721,6 +5723,7 @@ export class WhatsAppSessionManager {
         cursor += 1;
         if (idx >= rows.length) break;
         const row = rows[idx];
+        this.manualDisconnects.delete(row.session_id);
         const baseParams: Omit<SessionStartParams, 'freshAuth' | 'waitForCodeMs'> = {
           userId: row.user_id,
           sessionId: row.session_id,
@@ -5736,7 +5739,7 @@ export class WhatsAppSessionManager {
           });
         } catch (err) {
           logger.error({ err, sessionId: row.session_id }, 'Failed to restore WhatsApp session on boot; scheduling retry');
-          this.scheduleReconnect(baseParams, 5000);
+          this.scheduleReconnect(baseParams, 4000);
         }
       }
     });
@@ -5771,10 +5774,41 @@ export class WhatsAppSessionManager {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
     }
-    for (const sessionId of [...this.desiredSessions.keys(), ...this.sockets.keys(), ...this.timers.keys()]) {
+
+    const activeIds = Array.from(
+      new Set([...this.desiredSessions.keys(), ...this.sockets.keys(), ...this.timers.keys()])
+    );
+
+    // Flush latest Signal keys & creds to PostgreSQL before terminating sockets so restarts stay seamlessly linked
+    const flushJobs = Array.from(this.sessionFlushers.values()).map((fn) => fn().catch(() => {}));
+    if (flushJobs.length > 0) {
+      await Promise.race([
+        Promise.allSettled(flushJobs),
+        new Promise((resolve) => setTimeout(resolve, 4500)),
+      ]);
+    }
+
+    // Mark previously connected sessions as 'reconnecting' (never 'disconnected' or logged out) on graceful redeploy
+    const connectedIds = Array.from(this.authenticatedSessions);
+    if (connectedIds.length > 0) {
+      await this.pool
+        .query(
+          `UPDATE bot_connections
+           SET status = 'reconnecting',
+               last_error = NULL,
+               updated_at = NOW()
+           WHERE session_id = ANY($1::text[])
+             AND COALESCE((metadata->>'manuallyPaused')::boolean, false) = false`,
+          [connectedIds]
+        )
+        .catch(() => {});
+    }
+
+    for (const sessionId of activeIds) {
       this.manualDisconnects.add(sessionId);
       this.stopLocal(sessionId);
     }
+    this.sessionFlushers.clear();
   }
 
   private clearSessionRuntimeState(sessionId: string) {
@@ -5809,6 +5843,7 @@ export class WhatsAppSessionManager {
       }
     }
     this.authenticatedSessions.delete(sessionId);
+    this.sessionFlushers.delete(sessionId);
     this.sessionStartedAt.delete(sessionId);
     this.lastPresencePing.delete(sessionId);
     this.lastPreKeyCheck.delete(sessionId);

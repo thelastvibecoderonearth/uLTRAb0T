@@ -247,6 +247,30 @@ const NON_TEXT_MEDIA_TASKS = new Set<AiTaskType>([
   'text_to_speech',
 ]);
 
+let activePoolRotationCursor = 0;
+
+/**
+ * Rotates up to `maxPrimary` healthy, non-cooling models at the front of a ranked
+ * candidate list so multi-user traffic spreads evenly across the admin's active lineup
+ * without hammering a single model into 429 rate limits.
+ */
+export function rotatePrimaryModelPool<T extends { modelId: string }>(
+  ranked: T[],
+  primaryIds: string[],
+  cursor?: number
+): T[] {
+  if (ranked.length <= 1 || primaryIds.length === 0) return ranked;
+  const primarySet = new Set(primaryIds.slice(0, 4).map((id) => id.toLowerCase()));
+  const primary = ranked.filter((m) => primarySet.has(m.modelId.toLowerCase()));
+  if (primary.length <= 1) return ranked;
+  const rest = ranked.filter((m) => !primarySet.has(m.modelId.toLowerCase()));
+  const idx =
+    cursor !== undefined
+      ? Math.abs(Math.floor(cursor)) % primary.length
+      : (activePoolRotationCursor = (activePoolRotationCursor + 1) % primary.length);
+  return [...primary.slice(idx), ...primary.slice(0, idx), ...rest];
+}
+
 export async function selectRankedCandidatesForTask(
   pool: Pool,
   params: {
@@ -371,7 +395,8 @@ export async function selectRankedCandidatesForTask(
     }
     const fbIdx = fallbackRankMap.get(m.modelId.toLowerCase());
     if (fbIdx !== undefined) {
-      score += Math.max(0, 60 - fbIdx * 3);
+      // Strongly prioritize the admin's top 4 active user models while keeping fallbacks ready
+      score += fbIdx <= 4 ? 170 - fbIdx * 6 : Math.max(0, 60 - fbIdx * 3);
     }
 
     score += taskSuitabilityBonus(m, params.task, params.complexity);
@@ -393,7 +418,25 @@ export async function selectRankedCandidatesForTask(
     return score;
   };
 
-  const ranked = [...eligible].sort((a, b) => scoreModel(b) - scoreModel(a));
+  let ranked = [...eligible].sort((a, b) => scoreModel(b) - scoreModel(a));
+
+  // Rotate evenly across up to 4 healthy admin-selected active models in auto mode
+  if (!controlCfg.singleModelLock && selectionMode === 'auto' && controlCfg.fallbackOrder.length > 0) {
+    const healthyPrimaryIds = controlCfg.fallbackOrder
+      .slice(0, 4)
+      .filter((id) =>
+        ranked.some(
+          (m) =>
+            m.modelId.toLowerCase() === id.toLowerCase() &&
+            (!m.cooldownUntil || Date.parse(m.cooldownUntil) <= nowMs) &&
+            m.status !== 'RATE_LIMITED' &&
+            m.status !== 'TEMPORARILY_UNAVAILABLE'
+        )
+      );
+    if (healthyPrimaryIds.length > 1) {
+      ranked = rotatePrimaryModelPool(ranked, healthyPrimaryIds);
+    }
+  }
 
   if (controlCfg.singleModelLock && pinnedModelId) {
     const lockedMatch = ranked.find((r) => r.modelId.toLowerCase() === pinnedModelId!.toLowerCase());

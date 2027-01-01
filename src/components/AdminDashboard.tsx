@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
+  Code2,
   Cpu,
   Download,
   FileText,
@@ -24,8 +25,9 @@ import { apiFetch, getAuthToken } from '../lib/api';
 import { AdminWorkspaceSkeleton } from './LoadingSkeletons';
 import TextSizeControl from './TextSizeControl';
 import WorkerIntelligenceCenter from './WorkerIntelligenceCenter';
+import EmbedHtmlCard from './EmbedHtmlCard';
 
-type AdminTab = 'overview' | 'users' | 'fleet' | 'ai_pool' | 'features' | 'memory' | 'worker_intel' | 'logs';
+type AdminTab = 'overview' | 'users' | 'fleet' | 'ai_pool' | 'features' | 'memory' | 'worker_intel' | 'embed' | 'logs';
 
 interface AdminOverviewData {
   ok: boolean;
@@ -111,6 +113,7 @@ interface AiControlConfig {
   globalDailyRequestCap: number;
   maxOutputTokensDefault: number;
   preferredModelId: string | null;
+  fallbackOrder: string[];
 }
 
 interface MemoryPdfRow {
@@ -141,6 +144,7 @@ const ADMIN_NAV: Array<{ key: AdminTab; label: string; icon: React.ReactNode }> 
   { key: 'features', label: 'Feature Flags', icon: <ToggleRight className="h-4 w-4" /> },
   { key: 'memory', label: 'Memory PDFs', icon: <FileText className="h-4 w-4" /> },
   { key: 'worker_intel', label: 'Worker Intel', icon: <Server className="h-4 w-4" /> },
+  { key: 'embed', label: 'Embed HTML', icon: <Code2 className="h-4 w-4" /> },
   { key: 'logs', label: 'Activity Logs', icon: <ScrollText className="h-4 w-4" /> },
 ];
 
@@ -180,11 +184,18 @@ export default function AdminDashboard({
     autoSelectEnabled: true,
     responseCacheEnabled: true,
     globalDailyRequestCap: 1500,
-    maxOutputTokensDefault: 550,
+    maxOutputTokensDefault: 360,
     preferredModelId: null,
+    fallbackOrder: [],
   });
   const [importKeysText, setImportKeysText] = useState('');
   const [busyAi, setBusyAi] = useState(false);
+  const [modelSearch, setModelSearch] = useState('');
+  const [modelFreeOnly, setModelFreeOnly] = useState(true);
+  const [busyModelId, setBusyModelId] = useState<string | null>(null);
+  const [modelTestResults, setModelTestResults] = useState<
+    Record<string, { ok: boolean; latencyMs?: number | null; detail: string }>
+  >({});
   const [flags, setFlags] = useState<Record<string, boolean>>({});
   const [memoryPdfs, setMemoryPdfs] = useState<MemoryPdfRow[]>([]);
   const [logs, setLogs] = useState<ActivityEntry[]>([]);
@@ -222,7 +233,15 @@ export default function AdminDashboard({
         }>('/api/admin/ai-pool');
         setKeys(res.keys || []);
         setModels(res.models || []);
-        if (res.control) setAiControl((prev) => ({ ...prev, ...res.control }));
+        if (res.control) {
+          setAiControl((prev) => ({
+            ...prev,
+            ...res.control,
+            fallbackOrder: Array.isArray(res.control.fallbackOrder)
+              ? res.control.fallbackOrder
+              : prev.fallbackOrder,
+          }));
+        }
       }
       if (activeTab === 'features') {
         const res = await apiFetch<{ flags: Record<string, boolean> }>('/api/admin/features');
@@ -391,6 +410,117 @@ export default function AdminDashboard({
     setConfirmDeleteKeyId(null);
     setKeys((prev) => prev.filter((k) => k.id !== id));
     setNotice('API key removed from pool.');
+  }
+
+  async function handleToggleModelEnabled(model: ModelRow) {
+    setBusyModelId(model.modelId);
+    setError('');
+    setNotice('');
+    try {
+      const nextEnabled = !model.adminEnabled;
+      const res = await apiFetch<{ ok: boolean; model?: ModelRow }>('/api/admin/ai-pool/model-config', {
+        method: 'POST',
+        body: JSON.stringify({ modelId: model.modelId, adminEnabled: nextEnabled }),
+      });
+      setModels((prev) =>
+        prev.map((m) =>
+          m.modelId === model.modelId
+            ? res.model || { ...m, adminEnabled: nextEnabled, status: nextEnabled ? 'AVAILABLE' : 'DISABLED_BY_ADMIN' }
+            : m
+        )
+      );
+      setNotice(`${model.modelId} ${nextEnabled ? 'enabled' : 'disabled'} for platform routing.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update model.');
+    } finally {
+      setBusyModelId(null);
+    }
+  }
+
+  async function handleTestSingleModel(model: ModelRow) {
+    setBusyModelId(model.modelId);
+    setError('');
+    setNotice('');
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        probe?: {
+          ok?: boolean;
+          status?: string;
+          latencyMs?: number | null;
+          errorMessage?: string | null;
+          sampleOutput?: string | null;
+        };
+      }>('/api/admin/ai-pool/test-model', {
+        method: 'POST',
+        body: JSON.stringify({ modelId: model.modelId }),
+      });
+      const probe = res.probe;
+      const ok = Boolean(res.ok && probe?.ok !== false);
+      const detail = ok
+        ? (probe?.sampleOutput || 'Healthy reply verified').slice(0, 90)
+        : (probe?.errorMessage || probe?.status || 'Probe failed').slice(0, 120);
+      setModelTestResults((prev) => ({
+        ...prev,
+        [model.modelId]: { ok, latencyMs: probe?.latencyMs ?? null, detail },
+      }));
+      if (ok) {
+        setNotice(`Model OK: ${model.modelId}${probe?.latencyMs ? ` (${probe.latencyMs}ms)` : ''} — ${detail}`);
+      } else {
+        setError(`Model failed: ${model.modelId} — ${detail}`);
+      }
+      await loadTabData('ai_pool');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Model test failed.';
+      setModelTestResults((prev) => ({
+        ...prev,
+        [model.modelId]: { ok: false, detail: msg },
+      }));
+      setError(msg);
+    } finally {
+      setBusyModelId(null);
+    }
+  }
+
+  async function handleToggleTopModel(modelId: string) {
+    const currentTop = (aiControl.fallbackOrder || []).slice(0, 4);
+    const exists = currentTop.some((id) => id.toLowerCase() === modelId.toLowerCase());
+    let nextTop: string[];
+    if (exists) {
+      nextTop = currentTop.filter((id) => id.toLowerCase() !== modelId.toLowerCase());
+    } else {
+      if (currentTop.length >= 4) {
+        setError('You can select up to 4 active models in the rotation lineup. Remove one first.');
+        return;
+      }
+      nextTop = [...currentTop, modelId];
+    }
+    const nextFallback = [
+      ...nextTop,
+      ...(aiControl.fallbackOrder || []).filter(
+        (id) => !nextTop.some((t) => t.toLowerCase() === id.toLowerCase())
+      ),
+    ];
+    const nextControl = {
+      ...aiControl,
+      fallbackOrder: nextFallback,
+      preferredModelId: nextTop[0] || aiControl.preferredModelId,
+    };
+    setAiControl(nextControl);
+    setBusyAi(true);
+    setError('');
+    setNotice('');
+    try {
+      await apiFetch('/api/admin/ai-pool/control', {
+        method: 'POST',
+        body: JSON.stringify(nextControl),
+      });
+      setNotice(`Active user AI lineup updated (${nextTop.length}/4 models). Traffic rotates across them automatically.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save active model lineup.');
+    } finally {
+      setBusyAi(false);
+    }
   }
 
   async function handleToggleFlag(key: string) {
@@ -578,7 +708,14 @@ export default function AdminDashboard({
                     v{overview.version} · Role: {overview.role} · Uptime {overview.uptimeSec}s
                   </p>
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTab('embed')}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3 text-xs font-medium text-[#34D399] hover:bg-[#10B981]/20"
+                  >
+                    <Code2 className="h-3.5 w-3.5" /> Embed HTML
+                  </button>
                   <button
                     type="button"
                     disabled={pingingFleet}
@@ -956,39 +1093,171 @@ export default function AdminDashboard({
               </div>
             </section>
 
-            {models.length > 0 && (
-              <section className="surface-card space-y-3 rounded-2xl p-4 sm:p-5">
-                <h3 className="font-display text-sm font-semibold text-white">Verified Text Model Registry</h3>
-                <div className="max-h-72 overflow-y-auto rounded-xl border border-white/10 bg-[#0D121A]">
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 border-b border-white/10 bg-[#0D121A] text-[11px] text-zinc-400">
-                      <tr>
-                        <th className="px-3 py-2">Model ID</th>
-                        <th className="px-3 py-2">Free</th>
-                        <th className="px-3 py-2">Status</th>
-                        <th className="px-3 py-2 text-right">Latency</th>
-                        <th className="px-3 py-2 text-right">OK / Fail</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-white/[0.06]">
-                      {models.slice(0, 40).map((m) => (
-                        <tr key={m.modelId}>
-                          <td className="px-3 py-2 font-mono text-white">{m.modelId}</td>
-                          <td className="px-3 py-2 font-mono text-[#34D399]">{m.freeVerified ? '$0' : 'Paid'}</td>
-                          <td className="px-3 py-2 font-mono text-zinc-300">{m.status}</td>
-                          <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-400">
-                            {m.lastLatencyMs ? `${m.lastLatencyMs}ms` : '—'}
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-300">
-                            {m.successCount} / {m.failCount}
-                          </td>
-                        </tr>
+            {models.length > 0 && (() => {
+              const topFour = (aiControl.fallbackOrder || []).slice(0, 4);
+              const q = modelSearch.trim().toLowerCase();
+              const visibleModels = models.filter((m) => {
+                if (modelFreeOnly && !m.freeVerified && !m.isFreeVariant) return false;
+                if (!q) return true;
+                return m.modelId.toLowerCase().includes(q) || (m.displayName || '').toLowerCase().includes(q);
+              });
+
+              return (
+                <section className="surface-card space-y-4 rounded-2xl p-4 sm:p-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-sm font-semibold text-white">
+                        Active User AI Lineup ({topFour.length}/4 models)
+                      </h3>
+                      <p className="mt-0.5 text-xs text-zinc-400">
+                        Pick up to 4 healthy models to share user traffic evenly and stay resilient for everyone, with automatic failover.
+                      </p>
+                    </div>
+                  </div>
+
+                  {topFour.length > 0 ? (
+                    <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                      {topFour.map((id, idx) => (
+                        <div
+                          key={id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-[#10B981]/35 bg-[#10B981]/10 px-3 py-2 text-[11px]"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono font-semibold text-[#34D399]">#{idx + 1}</span>
+                            <p className="truncate font-mono text-white" title={id}>{id}</p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busyAi}
+                            onClick={() => void handleToggleTopModel(id)}
+                            className="shrink-0 rounded-lg border border-white/15 px-2 py-0.5 text-[10px] text-zinc-200 hover:border-red-500/60 hover:text-red-300"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
-              </section>
-            )}
+                    </div>
+                  ) : (
+                    <p className="rounded-xl border border-white/10 bg-[#0D121A] px-3 py-2.5 text-xs text-zinc-400">
+                      No lineup pinned yet — click <strong>Use (#1–4)</strong> below to pick up to 4 models.
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <h3 className="font-display text-sm font-semibold text-white">
+                      Model Registry ({visibleModels.length})
+                    </h3>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Filter models..."
+                        value={modelSearch}
+                        onChange={(e) => setModelSearch(e.target.value)}
+                        className="glass-input min-h-[34px] w-44 rounded-lg px-2.5 font-mono text-xs text-white"
+                      />
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-white/10 bg-[#0D121A] px-2.5 py-1.5 text-[11px] text-zinc-300">
+                        <input
+                          type="checkbox"
+                          checked={modelFreeOnly}
+                          onChange={(e) => setModelFreeOnly(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-[#10B981]"
+                        />
+                        Free only
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="max-h-96 overflow-auto rounded-xl border border-white/10 bg-[#0D121A]">
+                    <table className="w-full text-left text-xs">
+                      <thead className="sticky top-0 z-10 border-b border-white/10 bg-[#0D121A] text-[11px] text-zinc-400">
+                        <tr>
+                          <th className="px-3 py-2">Model ID</th>
+                          <th className="px-3 py-2">Free</th>
+                          <th className="px-3 py-2">Status</th>
+                          <th className="px-3 py-2 text-right">Latency</th>
+                          <th className="px-3 py-2 text-right">OK / Fail</th>
+                          <th className="px-3 py-2 text-right">Controls</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/[0.06]">
+                        {visibleModels.slice(0, 60).map((m) => {
+                          const topIdx = topFour.findIndex((id) => id.toLowerCase() === m.modelId.toLowerCase());
+                          const isTop = topIdx !== -1;
+                          const isBusy = busyModelId === m.modelId;
+                          const testRes = modelTestResults[m.modelId];
+
+                          return (
+                            <tr key={m.modelId} className={!m.adminEnabled ? 'opacity-60' : undefined}>
+                              <td className="px-3 py-2">
+                                <div className="font-mono text-white">{m.modelId}</div>
+                                {testRes && (
+                                  <div
+                                    className={`mt-0.5 text-[10px] ${
+                                      testRes.ok ? 'text-[#34D399]' : 'text-red-300'
+                                    }`}
+                                  >
+                                    {testRes.ok ? 'TEST OK' : 'TEST FAIL'}
+                                    {testRes.latencyMs ? ` · ${testRes.latencyMs}ms` : ''} — {testRes.detail}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-[#34D399]">
+                                {m.freeVerified ? '$0' : m.isFreeVariant ? 'Free*' : 'Paid'}
+                              </td>
+                              <td className="px-3 py-2 font-mono text-[11px] text-zinc-300">
+                                {m.adminEnabled ? m.status : 'DISABLED'}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-400">
+                                {m.lastLatencyMs ? `${m.lastLatencyMs}ms` : '—'}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono tabular-nums text-zinc-300">
+                                {m.successCount} / {m.failCount}
+                              </td>
+                              <td className="px-3 py-2 text-right">
+                                <div className="inline-flex flex-wrap justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={busyAi || (!isTop && topFour.length >= 4)}
+                                    onClick={() => void handleToggleTopModel(m.modelId)}
+                                    className={`rounded-lg px-2 py-1 text-[10px] font-semibold transition-colors disabled:opacity-40 ${
+                                      isTop
+                                        ? 'bg-[#10B981] text-[#04120B]'
+                                        : 'border border-[#10B981]/40 text-[#34D399] hover:bg-[#10B981]/15'
+                                    }`}
+                                  >
+                                    {isTop ? `In Top 4 (#${topIdx + 1})` : 'Use (#1–4)'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleToggleModelEnabled(m)}
+                                    className={`rounded-lg border px-2 py-1 text-[10px] font-medium disabled:opacity-40 ${
+                                      m.adminEnabled
+                                        ? 'border-white/15 text-zinc-200 hover:border-amber-400/60 hover:text-amber-200'
+                                        : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                                    }`}
+                                  >
+                                    {m.adminEnabled ? 'Disable' : 'Enable'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleTestSingleModel(m)}
+                                    className="rounded-lg border border-[#38BDF8]/40 px-2 py-1 text-[10px] font-medium text-[#38BDF8] hover:bg-[#38BDF8]/10 disabled:opacity-40"
+                                  >
+                                    {isBusy ? 'Testing…' : 'Test'}
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              );
+            })()}
           </div>
         )}
 
@@ -1068,6 +1337,9 @@ export default function AdminDashboard({
             onPingFleet={handlePingFleet}
           />
         )}
+
+        {/* EMBED HTML IFRAME GENERATOR */}
+        {tab === 'embed' && <EmbedHtmlCard />}
 
         {/* ACTIVITY LOGS */}
         {tab === 'logs' && (

@@ -75,6 +75,7 @@ export interface MenuRenderContext {
   menuStyle: 1 | 2 | 3;
   botName: string;
   ownerName: string;
+  pushName?: string;
   latencyMs: number;
   uptimeSec: number;
   appUrl: string;
@@ -241,11 +242,12 @@ function defaultContext(prefixOrCtx?: string | Partial<MenuRenderContext>): Menu
       prefix: prefixOrCtx || '.',
       botMode: 'public',
       menuStyle: 3,
-      botName: 'ULTIMATE BOT',
+      botName: 'ULTIMATE RESPONDER',
       ownerName: DEFAULT_OWNER_NAME,
+      pushName: undefined,
       latencyMs: 12,
       uptimeSec: Math.floor(process.uptime()),
-      appUrl: 'https://ultrab0t-production.up.railway.app',
+      appUrl: 'https://ultrab0t-production.up.railway.app/',
     };
   }
   const styleRaw = prefixOrCtx.menuStyle;
@@ -254,11 +256,12 @@ function defaultContext(prefixOrCtx?: string | Partial<MenuRenderContext>): Menu
     prefix: prefixOrCtx.prefix || '.',
     botMode: prefixOrCtx.botMode || 'public',
     menuStyle,
-    botName: prefixOrCtx.botName || 'ULTIMATE BOT',
+    botName: prefixOrCtx.botName || 'ULTIMATE RESPONDER',
     ownerName: prefixOrCtx.ownerName || DEFAULT_OWNER_NAME,
+    pushName: prefixOrCtx.pushName ? String(prefixOrCtx.pushName).trim().slice(0, 32) : undefined,
     latencyMs: Number.isFinite(prefixOrCtx.latencyMs) ? Math.max(1, Math.round(prefixOrCtx.latencyMs!)) : 12,
     uptimeSec: Number.isFinite(prefixOrCtx.uptimeSec) ? Math.max(0, Math.round(prefixOrCtx.uptimeSec!)) : Math.floor(process.uptime()),
-    appUrl: prefixOrCtx.appUrl || 'https://ultrab0t-production.up.railway.app',
+    appUrl: prefixOrCtx.appUrl || 'https://ultrab0t-production.up.railway.app/',
   };
 }
 
@@ -336,26 +339,41 @@ function renderHeroHeader(ctx: MenuRenderContext, title = 'MENU'): string {
   });
 }
 
-function renderCyberHeader(ctx: MenuRenderContext, title: string): string {
-  const modeTag = ctx.botMode === 'private' ? 'PRIVATE // LOCKED' : 'PUBLIC // OPEN';
-  const brand = ctx.botName.toUpperCase().slice(0, 18);
+const CATEGORY_DISPLAY_META: Record<number, { emoji: string; label: string }> = {
+  1: { emoji: '👑', label: 'OWNER' },
+  2: { emoji: '🧠', label: 'ARTIFICIAL INTELLIGENCE' },
+  3: { emoji: '📡', label: 'STATUS & REACTIONS' },
+  4: { emoji: '🛡️', label: 'ADMINISTRATION' },
+  5: { emoji: '⚙️', label: 'AUTOMATION' },
+  6: { emoji: '🎬', label: 'MEDIA & STUDIO' },
+  7: { emoji: '🗓️', label: 'SCHEDULING' },
+  8: { emoji: '🌐', label: 'GENERAL' },
+  9: { emoji: '🧰', label: 'UTILITIES' },
+  10: { emoji: '🎮', label: 'ENTERTAINMENT' },
+};
+
+function renderDecoratedBanner(ctx: MenuRenderContext, titleOverride?: string): string {
+  const brand = (titleOverride || (ctx.botName === 'ULTIMATE BOT' ? 'ULTIMATE RESPONDER' : ctx.botName))
+    .toUpperCase()
+    .slice(0, 22);
   return [
-    '```',
-    `┌─[ ⚡ ${brand} :: ${title} ]`,
-    `│ > VER    : v${WORKER_VERSION} (${TOTAL_REAL_COMMANDS} cmds)`,
-    `│ > PREFIX : [ ${ctx.prefix} ]   STYLE: CYBER-3`,
-    `│ > MODE   : ${modeTag}`,
-    `│ > PING   : ${ctx.latencyMs}ms   UP: ${formatBotUptime(ctx.uptimeSec)}`,
-    `│ > OPS    : ${ctx.ownerName.slice(0, 22)}`,
-    '└──────────────────────────────',
-    '```',
+    `╭━━━〔 ⚡ ${toMathBold(brand)} 〕━━━╮`,
+    `┃       ${toMathBold('ULTIMATE TECH')} ©`,
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
   ].join('\n');
 }
 
-function renderCyberFooter(ctx: MenuRenderContext, hint: string): string {
+function renderDecoratedFooter(ctx: MenuRenderContext, tagline = 'YOUR WHATSAPP. YOUR COMMAND CENTRE.'): string {
   return [
-    `> _${hint}_`,
-    `▸ *${ctx.appUrl}*`,
+    `╭━━〔 🔗 CONNECT WITH US 〕━━╮`,
+    `┃ 🌍 *BOT DASHBOARD*`,
+    `┃ ${ctx.appUrl}`,
+    `┃`,
+    `┃ ⚡ Powered by *Ultimate Tech ©*`,
+    `┃ 🚀 Built for smarter conversations.`,
+    `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+    '',
+    `    *${tagline}*`,
   ].join('\n');
 }
 
@@ -380,29 +398,51 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
 
   if (ctx.menuStyle === 3) {
     const pad = (n: number) => String(n).padStart(2, '0');
-    const modLines = MENU_CATEGORIES.map((c) => {
-      const tag = c.title.padEnd(10, ' ');
-      return `│ [${pad(c.id)}] ${tag} (${String(c.commands.length).padStart(2, '0')})  ${p}${c.aliases[0]}`;
+    const greetingName = ctx.pushName ? ctx.pushName.toUpperCase() : 'FRIEND';
+    const modeLabel = ctx.botMode === 'private' ? 'Private 🔒' : 'Public';
+    const categoryBlocks = MENU_CATEGORIES.map((c) => {
+      const meta = CATEGORY_DISPLAY_META[c.id] || { emoji: '▸', label: c.title };
+      return `┃\n┃ ${meta.emoji} *${pad(c.id)}. ${meta.label}*\n┃ └ \`${p}${c.aliases[0]}\``;
     });
-    const quickLines = [
-      `┌─[ ▸ QUICK EXEC ]─────────────`,
-      `│ ${p}allmenu       » all ${TOTAL_REAL_COMMANDS} cmds`,
-      `│ ${p}pair <phone>  » fast link code`,
-      `│ ${p}memory        » saved user nibs`,
-      `│ ${p}ai on|off     » toggle ai brain`,
-      `│ ${p}setmenu 1|2|3 » switch layout`,
-      `└──────────────────────────────`,
-    ];
+
     return [
-      renderCyberHeader(ctx, 'SYS'),
-      '```',
-      '┌─[ ◈ MODULES ]────────────────',
-      ...modLines,
-      '└──────────────────────────────',
+      renderDecoratedBanner(ctx),
       '',
-      ...quickLines,
-      '```',
-      renderCyberFooter(ctx, `Reply 1-${MENU_CATEGORIES.length} to open a module · 0 = home · just chat for AI`),
+      `👋 *HELLO, ${greetingName}!*`,
+      `_Your personal WhatsApp AI command centre._`,
+      '',
+      `╭━━〔 🤖 BOT INFORMATION 〕━━╮`,
+      `┃ ⚡ *Version:* ${WORKER_VERSION}`,
+      `┃ 🌍 *Mode:* ${modeLabel}`,
+      `┃ 🔹 *Prefix:* ${p}`,
+      `┃ 📚 *Commands:* ${TOTAL_REAL_COMMANDS}`,
+      `┃ ⏱️ *Uptime:* ${formatBotUptime(ctx.uptimeSec)} · *Ping:* ${ctx.latencyMs}ms`,
+      `┃ 🟢 *Status:* Online`,
+      `┃ 👑 *Owner:* ${ctx.ownerName}`,
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+      '',
+      `╭━━〔 📂 COMMAND CENTRE 〕━━╮`,
+      ...categoryBlocks,
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+      '',
+      `╭━━〔 ⚡ QUICK COMMANDS 〕━━╮`,
+      `┃ ▸ \`${p}allmenu\``,
+      `┃   View every available command`,
+      `┃`,
+      `┃ ▸ \`${p}pair 2547XXXXXXXX\``,
+      `┃   Generate WhatsApp pairing code`,
+      `┃`,
+      `┃ ▸ \`${p}mode public\``,
+      `┃   Switch bot access mode`,
+      `┃`,
+      `┃ ▸ \`${p}setmenu 1|2|3\``,
+      `┃   Change menu appearance`,
+      `┃`,
+      `┃ ▸ *Reply with 1–${MENU_CATEGORIES.length}*`,
+      `┃   Open any command category`,
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+      '',
+      renderDecoratedFooter(ctx),
     ].join('\n');
   }
 
@@ -456,23 +496,22 @@ export function renderCategoryMenu(
 
   if (ctx.menuStyle === 3) {
     const pad = String(cat.id).padStart(2, '0');
-    const cmdRows: string[] = [];
-    for (let i = 0; i < cat.commands.length; i += 2) {
-      const a = `${p}${cat.commands[i]}`.padEnd(14, ' ');
-      const b = cat.commands[i + 1] ? `${p}${cat.commands[i + 1]}` : '';
-      cmdRows.push(`│ ▸ ${a}${b}`);
-    }
+    const meta = CATEGORY_DISPLAY_META[cat.id] || { emoji: '▸', label: cat.title };
+    const cmdLines = cat.commands.map((cmd) => `┃ ▸ \`${p}${cmd}\``);
     return [
-      '```',
-      `┌─[ ${pad}/${MENU_CATEGORIES.length} :: ${cat.sectionCode} ]`,
-      `│ ${cat.description}`,
-      `├──────────────────────────────`,
-      ...cmdRows,
-      `└──────────────────────────────`,
-      '```',
-      ...detailedLines.slice(0, 12).map((line) => `› ${line}`),
+      renderDecoratedBanner(ctx, `${pad}. ${meta.label}`),
       '',
-      renderCyberFooter(ctx, `Reply 0 for Main Menu · ${p}allmenu for all ${TOTAL_REAL_COMMANDS} cmds`),
+      `╭━━〔 ${meta.emoji} ${meta.label} (${cat.commands.length}) 〕━━╮`,
+      `┃ _${cat.description}_`,
+      `┃`,
+      ...cmdLines,
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+      '',
+      `╭━━〔 📖 USAGE GUIDE 〕━━╮`,
+      ...detailedLines.slice(0, 14).map((line) => `┃ ▸ ${line}`),
+      `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+      '',
+      renderDecoratedFooter(ctx, `REPLY 0 FOR MAIN MENU · ${p}ALLMENU FOR ALL ${TOTAL_REAL_COMMANDS} COMMANDS`),
     ].join('\n');
   }
 
@@ -520,15 +559,20 @@ export function renderAllMenu(prefixOrCtx?: string | Partial<MenuRenderContext>)
 
   if (ctx.menuStyle === 3) {
     const sections = MENU_CATEGORIES.map((c) => {
+      const meta = CATEGORY_DISPLAY_META[c.id] || { emoji: '▸', label: c.title };
       const cmdLine = c.commands.map((cmd) => `${ctx.prefix}${cmd}`).join(' · ');
-      return `▸ *[${String(c.id).padStart(2, '0')}] ${c.title}* (${c.commands.length})\n  \`${cmdLine}\``;
+      return [
+        `╭━━〔 ${meta.emoji} ${String(c.id).padStart(2, '0')}. ${meta.label} (${c.commands.length}) 〕━━╮`,
+        `┃ ${cmdLine}`,
+        `╰━━━━━━━━━━━━━━━━━━━━━━━━━━╯`,
+      ].join('\n');
     });
     return [
-      renderCyberHeader(ctx, 'ALL-CMDS'),
+      renderDecoratedBanner(ctx, 'ALL COMMANDS'),
       '',
       ...sections,
       '',
-      renderCyberFooter(ctx, `Reply 1-${MENU_CATEGORIES.length} for detailed guide · ${ctx.prefix}setmenu 1|2|3`),
+      renderDecoratedFooter(ctx, `REPLY 1–${MENU_CATEGORIES.length} FOR GUIDE · ${ctx.prefix}SETMENU 1|2|3`),
     ].join('\n');
   }
 
@@ -756,6 +800,7 @@ export async function routePlatformCommand(
     menuStyle: settings.menuStyle,
     botName,
     ownerName,
+    pushName: params.rawMessage?.pushName || undefined,
     latencyMs,
     uptimeSec: Math.floor(process.uptime()),
     appUrl,

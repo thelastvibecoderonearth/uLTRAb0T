@@ -106,6 +106,24 @@ export function classifyPromptComplexity(params: {
   return 'standard_chat';
 }
 
+export function resolveOptimalMaxTokens(
+  complexity: PromptComplexity,
+  configuredDefault: number,
+  requestedMax?: number
+): number {
+  const defaultCap = Math.max(120, Math.round(configuredDefault || 360));
+  const complexityCap =
+    complexity === 'simple_greeting'
+      ? Math.min(defaultCap, 120)
+      : complexity === 'translation'
+        ? Math.min(defaultCap, 240)
+        : complexity === 'summarization'
+          ? Math.min(defaultCap, 260)
+          : defaultCap;
+  const target = requestedMax !== undefined ? Math.min(requestedMax, complexityCap) : complexityCap;
+  return Math.max(64, Math.min(defaultCap, Math.round(target)));
+}
+
 export function buildResponseCacheKey(parts: {
   scope: string;
   userId?: string | null;
@@ -565,9 +583,10 @@ export async function executeOpenRouterGateway(
     }
 
     const attempts: GatewayChatResult['attempts'] = [];
-    const maxTokens = Math.min(
+    const maxTokens = resolveOptimalMaxTokens(
+      complexity,
       controlCfg.maxOutputTokensDefault,
-      Math.max(64, req.maxTokens ?? (complexity === 'simple_greeting' ? 260 : controlCfg.maxOutputTokensDefault))
+      req.maxTokens
     );
     const overallBudgetMs = Math.max(8_000, Math.min(25_000, req.timeoutMs ?? 18_000));
     const overallDeadline = startedAt + overallBudgetMs;

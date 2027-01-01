@@ -12,25 +12,59 @@ import {
   resolveStoragePressureTier,
 } from '../server/whatsapp/db-maintenance.js';
 
-test('WhatsApp Cyber HUD menu style 3 renders decorated layout and keeps styles 1 & 2 working', () => {
-  const cyber = renderMainMenu({ prefix: '.', menuStyle: 3, ownerName: 'Alex' });
-  assert.match(cyber, /┌─\[/);
-  assert.match(cyber, /\[01\]/);
-  assert.match(cyber, /QUICK EXEC/);
-  assert.match(cyber, /https:\/\/ultrab0t-production\.up\.railway\.app/);
+import {
+  buildInlineIframeSnippet,
+  buildStandaloneIframeHtml,
+} from '../src/lib/embedHtml.js';
+import { rotatePrimaryModelPool } from '../server/whatsapp/ai-selector.js';
+import { resolveOptimalMaxTokens } from '../server/whatsapp/openrouter-gateway.js';
 
-  const category = renderCategoryMenu('ai', { prefix: '.', menuStyle: 3 });
-  assert.match(category, /┌─\[/);
-  assert.match(category, /\.ai/);
+test('WhatsApp decorated Ultimate Responder menu style 3 renders rounded layout with dynamic pushName and keeps styles 1 & 2 working', () => {
+  const main = renderMainMenu({ prefix: '.', menuStyle: 3, ownerName: 'khamic inc', pushName: 'Alex' });
+  assert.match(main, /╭━━━〔 ⚡/);
+  assert.match(main, /HELLO, ALEX!/);
+  assert.match(main, /BOT INFORMATION/);
+  assert.match(main, /COMMAND CENTRE/);
+  assert.match(main, /QUICK COMMANDS/);
+  assert.match(main, /CONNECT WITH US/);
+  assert.match(main, /https:\/\/ultrab0t-production\.up\.railway\.app/);
+  assert.match(main, /YOUR WHATSAPP\. YOUR COMMAND CENTRE\./);
+
+  const category = renderCategoryMenu(2, { prefix: '.', menuStyle: 3 });
+  assert.match(category, /╭━━〔/);
+  assert.match(category, /ARTIFICIAL INTELLIGENCE/);
+  assert.match(category, /USAGE GUIDE/);
 
   const all = renderAllMenu({ prefix: '.', menuStyle: 3 });
-  assert.match(all, /┌─\[/);
-  assert.match(all, /CORE MODULES|OWNER|AI/i);
+  assert.match(all, /ALL COMMANDS|OWNER/);
+  assert.match(all, /CONNECT WITH US/);
 
   const compact = renderMainMenu({ prefix: '.', menuStyle: 1 });
   const boxed = renderMainMenu({ prefix: '.', menuStyle: 2 });
   assert.ok(compact.length > 40);
   assert.ok(boxed.length > 40);
+});
+
+test('Embed HTML generator builds standalone index.html and inline iframe snippet with single swappable URL', () => {
+  const html = buildStandaloneIframeHtml({
+    targetUrl: 'https://ultrab0t-production.up.railway.app/',
+    pageTitle: 'Ultimate Bot',
+    description: 'WhatsApp AI Command Centre',
+    includeLoadingOverlay: true,
+    allowClipboardAndMedia: true,
+  });
+  assert.match(html, /<!doctype html>/i);
+  assert.match(html, /var BOT_APP_URL = "https:\/\/ultrab0t-production\.up\.railway\.app\/"/);
+  assert.match(html, /<iframe[\s\S]*id="ub-app-frame"/);
+  assert.match(html, /ub-loader/);
+
+  const snippet = buildInlineIframeSnippet({
+    targetUrl: 'ultrab0t-production.up.railway.app',
+    pageTitle: 'Ultimate Bot',
+    allowClipboardAndMedia: false,
+  });
+  assert.match(snippet, /src="https:\/\/ultrab0t-production\.up\.railway\.app"/);
+  assert.equal(/microphone/.test(snippet), false);
 });
 
 test('extractHeuristicContactInsights captures compact user & people nibs while skipping stopwords', () => {
@@ -107,4 +141,32 @@ test('resolveStoragePressureTier scales accurately across a 200 MB budget', () =
   assert.equal(resolveStoragePressureTier(60 * mb, 200 * mb).tier, 'normal');
   assert.equal(resolveStoragePressureTier(150 * mb, 200 * mb).tier, 'pressure');
   assert.equal(resolveStoragePressureTier(180 * mb, 200 * mb).tier, 'critical');
+});
+
+test('rotatePrimaryModelPool balances requests across up to 4 active models while keeping fallback intact', () => {
+  const ranked = [
+    { modelId: 'm1:free' },
+    { modelId: 'm2:free' },
+    { modelId: 'm3:free' },
+    { modelId: 'm4:free' },
+    { modelId: 'fallback:free' },
+  ];
+  const primary = ['m1:free', 'm2:free', 'm3:free', 'm4:free'];
+
+  const r0 = rotatePrimaryModelPool(ranked, primary, 0).map((m) => m.modelId);
+  const r1 = rotatePrimaryModelPool(ranked, primary, 1).map((m) => m.modelId);
+  const r3 = rotatePrimaryModelPool(ranked, primary, 3).map((m) => m.modelId);
+
+  assert.deepEqual(r0, ['m1:free', 'm2:free', 'm3:free', 'm4:free', 'fallback:free']);
+  assert.deepEqual(r1, ['m2:free', 'm3:free', 'm4:free', 'm1:free', 'fallback:free']);
+  assert.deepEqual(r3, ['m4:free', 'm1:free', 'm2:free', 'm3:free', 'fallback:free']);
+});
+
+test('resolveOptimalMaxTokens trims token budgets on simple tasks to minimize AI credit usage', () => {
+  assert.equal(resolveOptimalMaxTokens('simple_greeting', 360), 120);
+  assert.equal(resolveOptimalMaxTokens('translation', 360), 240);
+  assert.equal(resolveOptimalMaxTokens('summarization', 360), 260);
+  assert.equal(resolveOptimalMaxTokens('standard_chat', 360), 360);
+  assert.equal(resolveOptimalMaxTokens('simple_greeting', 360, 500), 120);
+  assert.equal(resolveOptimalMaxTokens('coding_technical', 360, 200), 200);
 });

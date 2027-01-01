@@ -18,8 +18,9 @@ import {
   runIdleMemoryPdfConsolidation,
 } from './memory-pdf-service.js';
 import { getWorkerSigningSecret, inspectEncryptedCredsStatus } from './neon-auth-state.js';
-import { listRegistryModels } from './openrouter-catalog.js';
+import { listRegistryModels, updateRegistryModelAdminConfig } from './openrouter-catalog.js';
 import { executeOpenRouterGateway } from './openrouter-gateway.js';
+import { runSingleModelTest } from './openrouter-tester.js';
 import {
   deleteOpenRouterPoolKey,
   getAiControlConfig,
@@ -2125,6 +2126,44 @@ export async function handleWebApiRequest(
           error: ai.error ?? null,
           attempts: ai.attempts,
         });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/ai-pool/model-config') {
+        const body = await readJsonBody(req);
+        const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (!modelId || /\s/.test(modelId) || modelId.length > 140) {
+          sendJson(res, 400, { error: 'Enter a valid modelId.' });
+          return true;
+        }
+        const updated = await updateRegistryModelAdminConfig(ctx.pool, modelId, {
+          adminEnabled: typeof body.adminEnabled === 'boolean' ? body.adminEnabled : undefined,
+          preferredRank:
+            body.preferredRank === null
+              ? null
+              : typeof body.preferredRank === 'number' && Number.isFinite(body.preferredRank)
+                ? body.preferredRank
+                : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: 'Model not found in registry.' });
+          return true;
+        }
+        sendJson(res, 200, { ok: true, model: updated });
+        return true;
+      }
+
+      if (method === 'POST' && pathname === '/api/admin/ai-pool/test-model') {
+        const body = await readJsonBody(req);
+        const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+        if (!modelId || /\s/.test(modelId) || modelId.length > 140) {
+          sendJson(res, 400, { error: 'Enter a valid modelId to test.' });
+          return true;
+        }
+        const probe = await runSingleModelTest(ctx.pool, modelId, 'manual_admin', {
+          forceBypassQuota: true,
+        });
+        sendJson(res, 200, { ok: probe.ok, probe });
         return true;
       }
 
