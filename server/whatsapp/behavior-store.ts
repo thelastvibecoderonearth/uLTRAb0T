@@ -531,9 +531,9 @@ export async function upsertContactMemory(
   const existing = await getContactProfile(pool, params.userId, params.remoteJid);
   const id = existing?.id ?? crypto.randomUUID();
 
-  const mergedLikes = sanitizeStringList([...(existing?.likes ?? []), ...(params.addLikes ?? [])], 15, 80);
-  const mergedDislikes = sanitizeStringList([...(existing?.dislikes ?? []), ...(params.addDislikes ?? [])], 12, 80);
-  const mergedFacts = sanitizeStringList([...(existing?.facts ?? []), ...(params.addFacts ?? [])], 18, 120);
+  const mergedLikes = sanitizeStringList([...(existing?.likes ?? []), ...(params.addLikes ?? [])], 12, 60);
+  const mergedDislikes = sanitizeStringList([...(existing?.dislikes ?? []), ...(params.addDislikes ?? [])], 10, 60);
+  const mergedFacts = sanitizeStringList([...(existing?.facts ?? []), ...(params.addFacts ?? [])], 16, 96);
 
   const nextMood: DayMood = params.dayMood && VALID_DAY_MOODS.has(params.dayMood)
     ? params.dayMood
@@ -542,19 +542,19 @@ export async function upsertContactMemory(
     params.moodConfidence !== undefined
       ? Math.max(10, Math.min(99, Math.round(params.moodConfidence)))
       : (existing?.moodConfidence ?? 50);
-  const nextEmotionalState = sanitizeShortText(params.emotionalState, 120) || existing?.emotionalState || null;
+  const nextEmotionalState = sanitizeShortText(params.emotionalState, 100) || existing?.emotionalState || null;
   const nextMasked =
     params.maskedEmotionDetected !== undefined
       ? params.maskedEmotionDetected
       : (existing?.maskedEmotionDetected ?? false);
   const nextMaskedNote =
     params.maskedEmotionNote !== undefined
-      ? sanitizeShortText(params.maskedEmotionNote, 180) || null
+      ? sanitizeShortText(params.maskedEmotionNote, 140) || null
       : (existing?.maskedEmotionNote ?? null);
 
-  const nextDisplayName = sanitizeShortText(params.displayName, 80) || existing?.displayName || null;
-  const nextRelVibe = sanitizeShortText(params.relationshipVibe, 120) || existing?.relationshipVibe || null;
-  const nextPersNotes = sanitizeShortText(params.personalityNotes, 300) || existing?.personalityNotes || null;
+  const nextDisplayName = sanitizeShortText(params.displayName, 64) || existing?.displayName || null;
+  const nextRelVibe = sanitizeShortText(params.relationshipVibe, 96) || existing?.relationshipVibe || null;
+  const nextPersNotes = sanitizeShortText(params.personalityNotes, 240) || existing?.personalityNotes || null;
   const nextCount = (existing?.interactionsCount ?? 0) + (params.incrementInteractions === false ? 0 : 1);
 
   const profileFieldsUnchanged =
@@ -590,7 +590,7 @@ export async function upsertContactMemory(
         masked: Boolean(nextMasked),
         at: new Date().toISOString(),
       });
-      nextHistory = nextHistory.slice(0, 10);
+      nextHistory = nextHistory.slice(0, 8);
     }
   }
 

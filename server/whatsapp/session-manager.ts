@@ -2495,7 +2495,7 @@ export class WhatsAppSessionManager {
             ) {
               pairingRequested = true;
               try {
-                await new Promise((r) => setTimeout(r, 200));
+                await new Promise((r) => setTimeout(r, 60));
                 if (this.sockets.get(params.sessionId) !== sock || this.manualDisconnects.has(params.sessionId)) {
                   finishWait({ error: 'WhatsApp socket closed before generating pairing code.' });
                   return;
@@ -2506,24 +2506,42 @@ export class WhatsAppSessionManager {
                   return;
                 }
                 const digits = normalizedPhone;
-                const code = await sock.requestPairingCode(digits);
+                let code = '';
+                try {
+                  code = await sock.requestPairingCode(digits);
+                } catch (firstErr) {
+                  const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+                  const wsRetry = (sock as unknown as { ws?: { isOpen?: boolean; isClosed?: boolean } }).ws;
+                  if (
+                    !wsRetry?.isClosed &&
+                    wsRetry?.isOpen !== false &&
+                    this.sockets.get(params.sessionId) === sock &&
+                    !/rate|429|ban|invalid/i.test(firstMsg)
+                  ) {
+                    await new Promise((r) => setTimeout(r, 400));
+                    code = await sock.requestPairingCode(digits);
+                  } else {
+                    throw firstErr;
+                  }
+                }
                 issuedCodeOrQr = true;
-                await saveCreds().catch(() => {});
-                await flushSaves().catch(() => {});
-                await this.pool.query(
-                  `UPDATE bot_connections
-                   SET status = 'waiting_pairing_code',
-                       connection_method = 'pairing_code',
-                       pairing_code = $1,
-                       pairing_code_expires_at = $2,
-                       phone_number = $3,
-                       qr_code = NULL,
-                       qr_expires_at = NULL,
-                       last_error = NULL,
-                       updated_at = NOW()
-                   WHERE session_id = $4`,
-                  [code, new Date(Date.now() + 180_000), digits, params.sessionId]
-                );
+                await Promise.all([
+                  saveCreds().then(() => flushSaves()).catch(() => {}),
+                  this.pool.query(
+                    `UPDATE bot_connections
+                     SET status = 'waiting_pairing_code',
+                         connection_method = 'pairing_code',
+                         pairing_code = $1,
+                         pairing_code_expires_at = $2,
+                         phone_number = $3,
+                         qr_code = NULL,
+                         qr_expires_at = NULL,
+                         last_error = NULL,
+                         updated_at = NOW()
+                     WHERE session_id = $4`,
+                    [code, new Date(Date.now() + 180_000), digits, params.sessionId]
+                  ),
+                ]);
                 recordWorkerActivity({
                   category: 'whatsapp',
                   summary: `Pairing code issued (${params.sessionId.slice(0, 14)})`,
@@ -4926,7 +4944,7 @@ export class WhatsAppSessionManager {
         method: 'pairing_code',
         phoneNumber: intlDigits,
         freshAuth: true,
-        waitForCodeMs: 15_000,
+        waitForCodeMs: 18_000,
       });
       if (!result.pairingCode) {
         return {

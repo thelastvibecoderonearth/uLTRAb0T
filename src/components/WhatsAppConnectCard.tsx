@@ -235,7 +235,7 @@ export default function WhatsAppConnectCard({
     };
   }, [initialData, loadState, isPendingHandshake, isLiveWs]);
 
-  const cooldownLeftSec = Math.max(0, Math.ceil((lastRequestedAt + 5000 - nowMs) / 1000));
+  const cooldownLeftSec = Math.max(0, Math.ceil((lastRequestedAt + 3000 - nowMs) / 1000));
 
   async function startConnect(chosenMethod: 'pairing_code' | 'qr', explicitPhone?: string) {
     if (busy) return;

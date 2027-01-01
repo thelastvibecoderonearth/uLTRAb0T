@@ -63,6 +63,7 @@ import {
   startIdleMemoryPdfLoop,
   stopIdleMemoryPdfLoop,
 } from './memory-pdf-service.js';
+import { startDatabaseMaintenanceLoop } from './db-maintenance.js';
 import { handleWebApiRequest } from './web-api.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -237,7 +238,7 @@ if (dbUrl) {
     const isLocalDatabase = dbHost === 'localhost' || dbHost === '127.0.0.1';
     const realPool = new Pool({
       connectionString: dbUrl,
-      max: Number(cleanEnv('PG_POOL_MAX')) || 35,
+      max: Number(cleanEnv('PG_POOL_MAX')) || 20,
       connectionTimeoutMillis: 15_000,
       idleTimeoutMillis: 30_000,
       keepAlive: true,
@@ -294,6 +295,7 @@ let heartbeatTimer: NodeJS.Timeout | null = null;
 let standbyLeaseTimer: NodeJS.Timeout | null = null;
 let selfPingTimer: NodeJS.Timeout | null = null;
 let jobPoller: { stop: () => void } | null = null;
+let dbMaintenanceLoop: { stop: () => void } | null = null;
 let lastExternalKeepAliveTriggerAt = 0;
 let workerLeaseHeld = false;
 let workerFencingToken = 0;
@@ -480,7 +482,9 @@ async function buildDetailedHealthPayload(dbOk: boolean) {
       held: workerLeaseHeld,
       ownerId: leaseOwner?.ownerId ?? (workerLeaseHeld ? getWorkerInstanceId() : null),
       fencingToken: workerFencingToken || leaseOwner?.fencingToken || 0,
-      expiresAtIso: workerLeaseExpiresAtIso ?? leaseOwner?.expiresAtIso ?? null,
+      expiresAtIso: workerLeaseHeld
+        ? (workerLeaseExpiresAtIso ?? leaseOwner?.expiresAtIso ?? null)
+        : (leaseOwner?.expiresAtIso ?? null),
       released: Boolean(leaseOwner?.released),
     },
     sessions: sessionSummary,
@@ -2391,7 +2395,7 @@ async function verifyNeonAndRestore(): Promise<void> {
       }
       workerLeaseHeld = leaseRes.acquired;
       workerFencingToken = leaseRes.fencingToken;
-      workerLeaseExpiresAtIso = leaseRes.expiresAtIso;
+      workerLeaseExpiresAtIso = leaseRes.acquired ? leaseRes.expiresAtIso : null;
       manager.setLeadershipState(workerLeaseHeld, workerFencingToken);
 
       void syncEnvAiProviders(pool)
@@ -2409,6 +2413,11 @@ async function verifyNeonAndRestore(): Promise<void> {
       });
       if (!jobPoller) {
         jobPoller = startJobPoller(pool, manager, { isLeader: () => workerLeaseHeld && !shuttingDown });
+      }
+      if (!dbMaintenanceLoop) {
+        dbMaintenanceLoop = startDatabaseMaintenanceLoop(pool, {
+          isLeader: () => workerLeaseHeld && !shuttingDown,
+        });
       }
       recordWorkerActivity({
         category: 'system',
@@ -2513,6 +2522,10 @@ async function shutdown() {
   if (jobPoller) {
     jobPoller.stop();
     jobPoller = null;
+  }
+  if (dbMaintenanceLoop) {
+    dbMaintenanceLoop.stop();
+    dbMaintenanceLoop = null;
   }
   stopAiSelfHealingLoop();
   stopIdleMemoryPdfLoop();

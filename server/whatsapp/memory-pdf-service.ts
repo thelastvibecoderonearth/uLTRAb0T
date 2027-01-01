@@ -209,9 +209,34 @@ function deterministicUuidForMemory(userId: string, remoteJid: string): string {
 export function extractDeterministicMemoryFacts(messages: Array<{ direction: string; content: string }>): string[] {
   const facts: string[] = [];
   const seen = new Set<string>();
+  const relStopwords = /^(?:is|was|has|had|said|told|went|just|and|or|but|likes|loves|hates|always|never|wants|needs|got|did|does|can|will|would|the|this|that|very|really|also|too|now|here|there|my|me|he|she|they|we|you|him|her)$/i;
+  const relMap: Record<string, string> = {
+    bro: 'Brother',
+    brother: 'Brother',
+    sis: 'Sister',
+    sister: 'Sister',
+    mom: 'Mom',
+    mum: 'Mom',
+    mother: 'Mother',
+    dad: 'Dad',
+    father: 'Father',
+    gf: 'Girlfriend',
+    girlfriend: 'Girlfriend',
+    bf: 'Boyfriend',
+    boyfriend: 'Boyfriend',
+    wife: 'Wife',
+    husband: 'Husband',
+    partner: 'Partner',
+    boss: 'Boss',
+    friend: 'Friend',
+    bestie: 'Bestie',
+    cousin: 'Cousin',
+    roommate: 'Roommate',
+    mentor: 'Mentor',
+  };
 
   const addFact = (raw: string) => {
-    const clean = sanitizeShortText(raw, 160);
+    const clean = sanitizeShortText(raw, 110);
     if (!clean || clean.length < 4) return;
     const norm = clean.toLowerCase();
     if (seen.has(norm)) return;
@@ -224,26 +249,43 @@ export function extractDeterministicMemoryFacts(messages: Array<{ direction: str
     const text = (msg.content || '').trim();
     if (!text || text.length < 6 || text.startsWith('.') || text.startsWith('!')) continue;
 
-    const nameM = text.match(/\b(?:my name is|call me|i am called)\s+([a-z][a-z' -]{1,32})/i);
+    const nameM = text.match(/\b(?:my name is|call me|i am called|i go by|jina langu ni)\s+([a-z][a-z' -]{1,28})/i);
     if (nameM?.[1]) addFact(`Preferred name: ${nameM[1].trim()}`);
 
-    const cityM = text.match(/\b(?:i live in|i stay in|i am from|based in)\s+([a-z0-9 ,'-]{2,40})/i);
+    const cityM = text.match(/\b(?:i live in|i stay in|i am from|based in|natoka|naishi)\s+([a-z0-9 ,'-]{2,36})/i);
     if (cityM?.[1]) addFact(`Location: ${cityM[1].trim()}`);
 
-    const workM = text.match(/\b(?:i work as|my job is|i study|i am studying)\s+([^.!?\n]{3,65})/i);
+    const workM = text.match(/\b(?:i work as|i work at|my job is|i study|i am studying|student at|i run a)\s+([^.!?\n]{3,56})/i);
     if (workM?.[1]) addFact(`Work/Study: ${workM[1].trim()}`);
 
-    const bdayM = text.match(/\b(?:my birthday is|born on)\s+([^.!?\n]{3,40})/i);
+    const ageM = text.match(/\b(?:i am|i'?m|turning)\s+(\d{1,2})\s*(?:years?\s+old|yrs?\s+old|yo)\b/i);
+    if (ageM?.[1]) {
+      const ageNum = Number(ageM[1]);
+      if (ageNum >= 10 && ageNum <= 99) addFact(`Age: ${ageNum}`);
+    }
+
+    const bdayM = text.match(/\b(?:my birthday is|born on)\s+([^.!?\n]{3,36})/i);
     if (bdayM?.[1]) addFact(`Birthday: ${bdayM[1].trim()}`);
 
-    const prefM = text.match(/\b(?:i really love|i love|my favorite is|i prefer|i hate|i dislike)\s+([^.!?\n]{3,70})/i);
-    if (prefM?.[0]) addFact(`Preference note: ${prefM[0].trim()}`);
+    const goalM = text.match(/\b(?:my goal is|i'?m working on|i am working on|planning to|saving for)\s+([^.!?\n]{3,56})/i);
+    if (goalM?.[1]) addFact(`Goal: ${goalM[1].trim()}`);
 
-    const rememberM = text.match(/\b(?:remember that|don't forget|please note)\s+([^.!?\n]{4,120})/i);
-    if (rememberM?.[1]) addFact(`Explicit note: ${rememberM[1].trim()}`);
+    const prefM = text.match(/\b(?:i really love|i love|my favorite is|i prefer|napenda|i hate|i dislike|sipendi)\s+([^.!?\n]{3,56})/i);
+    if (prefM?.[0]) addFact(`Preference: ${prefM[0].trim()}`);
+
+    const relRegex = /\b[Mm]y\s+(bro(?:ther)?|sis(?:ter)?|mom|mum|mother|dad|father|gf|girlfriend|bf|boyfriend|wife|husband|partner|boss|friend|bestie|cousin|roommate|mentor)\s+(?:is\s+|named\s+|called\s+)?([A-Z][a-z]{1,18})\b/g;
+    let rm: RegExpExecArray | null;
+    while ((rm = relRegex.exec(text)) !== null) {
+      const person = rm[2].trim();
+      if (relStopwords.test(person)) continue;
+      addFact(`${relMap[rm[1].toLowerCase()] || rm[1]}: ${person}`);
+    }
+
+    const rememberM = text.match(/\b(?:remember that|don't forget|please note)\s+([^.!?\n]{4,96})/i);
+    if (rememberM?.[1]) addFact(`Note: ${rememberM[1].trim()}`);
   }
 
-  return facts.slice(0, 18);
+  return facts.slice(0, 16);
 }
 
 export async function consolidateContactMemoryToPdf(
@@ -436,12 +478,14 @@ export async function consolidateContactMemoryToPdf(
   }
 
   const title = `Memory Dossier: ${contactName}`.slice(0, 140);
+  const compactText = canonicalText.slice(0, 6000);
+  // Store empty pdf_b64 to avoid duplicating binary PDF base64 in limited PostgreSQL storage;
+  // getMemoryPdfById regenerates the exact PDF on demand from content_text.
   const pdfBuffer = buildMemoryPdfBuffer({
     title,
     subtitle: `Contact ${params.remoteJid} | Synced from AI Long-Term Memory`,
     sections,
   });
-  const pdfB64 = pdfBuffer.toString('base64');
   const factsCount = mergedFacts.length + likes.length + dislikes.length;
   const pdfId = existing?.id || deterministicUuidForMemory(params.userId, params.remoteJid);
 
@@ -455,13 +499,13 @@ export async function consolidateContactMemoryToPdf(
        id, user_id, remote_jid, contact_name, title, content_text, content_hash,
        pdf_b64, facts_count, byte_size, last_consolidated_at, updated_at
      )
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+     VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $9, NOW(), NOW())
      ON CONFLICT (user_id, remote_jid) DO UPDATE SET
        contact_name = EXCLUDED.contact_name,
        title = EXCLUDED.title,
        content_text = EXCLUDED.content_text,
        content_hash = EXCLUDED.content_hash,
-       pdf_b64 = EXCLUDED.pdf_b64,
+       pdf_b64 = '',
        facts_count = EXCLUDED.facts_count,
        byte_size = EXCLUDED.byte_size,
        last_consolidated_at = NOW(),
@@ -473,9 +517,8 @@ export async function consolidateContactMemoryToPdf(
       params.remoteJid,
       contactName,
       title,
-      canonicalText,
+      compactText,
       contentHash,
-      pdfB64,
       factsCount,
       pdfBuffer.length,
     ]
@@ -681,6 +724,19 @@ export async function getMemoryPdfById(
 
   const row = res.rows[0];
   if (!row) return null;
+  const pdfBuffer =
+    row.pdf_b64 && row.pdf_b64.length > 0
+      ? Buffer.from(row.pdf_b64, 'base64')
+      : buildMemoryPdfBuffer({
+          title: row.title || `Memory Dossier: ${row.contact_name || row.remote_jid}`,
+          subtitle: `Contact ${row.remote_jid} | Generated on demand`,
+          sections: [
+            {
+              heading: 'Long-Term Memory Notes',
+              lines: (row.content_text || '').split(/\r?\n/).filter(Boolean).slice(0, 120),
+            },
+          ],
+        });
   return {
     id: row.id,
     userId: row.user_id,
@@ -690,11 +746,11 @@ export async function getMemoryPdfById(
     contentText: row.content_text,
     contentHash: row.content_hash,
     factsCount: Number(row.facts_count || 0),
-    byteSize: Number(row.byte_size || 0),
+    byteSize: pdfBuffer.length,
     lastConsolidatedAt: row.last_consolidated_at.toISOString(),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
-    pdfBuffer: Buffer.from(row.pdf_b64, 'base64'),
+    pdfBuffer,
   };
 }
 

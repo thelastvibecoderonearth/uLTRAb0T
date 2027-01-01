@@ -10,7 +10,7 @@ import { recordWorkerActivity } from './worker-activity.js';
 import { publishWorkerEvent } from './ws-hub.js';
 
 const logger = pino({ level: resolveLogLevel() });
-const MAX_DB_MEDIA_BYTES = 3_500_000; // 3.5MB safe base64 cap for Neon row storage
+const MAX_DB_MEDIA_BYTES = 380_000; // 380 KB DB base64 cache cap for 1,000-user ~200 MB budget (owner chat forward sends full buffer)
 
 export interface ViewOnceItemRecord {
   id: string;

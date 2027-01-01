@@ -661,6 +661,7 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
 
     const parsed: CachedDecryptedPoolRow[] = [];
     const seen = new Set<string>();
+    let decryptFailures = 0;
     for (const row of poolRes.rows) {
       try {
         const dec = decryptWorkerSecret(row.encrypted_api_key).trim();
@@ -676,8 +677,13 @@ export async function resolveOpenRouterApiKeys(pool: Pool): Promise<string[]> {
           lastUsedMs: Number.isFinite(lu) ? lu : 0,
         });
       } catch {
-        // ignore corrupted entry
+        decryptFailures += 1;
       }
+    }
+    if (decryptFailures > 0 && parsed.length === 0) {
+      console.warn(
+        `[OpenRouter Pool] Failed to decrypt ${decryptFailures} API key(s) from PostgreSQL. Ensure Railway does not override APP_SECRET/SESSION_SECRET/WHATSAPP_WORKER_SECRET differently from the instance that saved the keys, or re-import the keys in Admin -> AI Pool.`
+      );
     }
     baseRows = parsed;
     cachedPoolRows = { rows: baseRows, loadedAt: now };

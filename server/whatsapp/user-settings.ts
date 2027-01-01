@@ -17,7 +17,7 @@ export interface UserBotSettings {
   userId: string;
   commandPrefix: string;
   botMode: 'public' | 'private';
-  menuStyle: 1 | 2;
+  menuStyle: 1 | 2 | 3;
   ownerName: string | null;
   aiEnabled: boolean;
   autoReplyEnabled: boolean;
@@ -73,7 +73,7 @@ export const DEFAULT_OWNER_NAME = 'khamic inc';
 const DEFAULT_SETTINGS_BASE: Omit<UserBotSettings, 'userId' | 'updatedAt'> = {
   commandPrefix: '.',
   botMode: 'public',
-  menuStyle: 2,
+  menuStyle: 3,
   ownerName: DEFAULT_OWNER_NAME,
   aiEnabled: true,
   autoReplyEnabled: true,
@@ -164,8 +164,8 @@ function mapSettingsRow(userId: string, row?: Record<string, unknown>, personaRo
   const modeRaw = String(row?.bot_mode || 'public').trim().toLowerCase();
   const botMode: 'public' | 'private' = modeRaw === 'private' ? 'private' : 'public';
 
-  const menuStyleRaw = Number(row?.menu_style ?? 2);
-  const menuStyle: 1 | 2 = menuStyleRaw === 1 ? 1 : 2;
+  const menuStyleRaw = Number(row?.menu_style ?? 3);
+  const menuStyle: 1 | 2 | 3 = menuStyleRaw === 1 ? 1 : menuStyleRaw === 2 ? 2 : 3;
 
   const ownerName = row?.owner_name ? sanitizeShortText(row.owner_name, 60) || DEFAULT_OWNER_NAME : DEFAULT_OWNER_NAME;
 
@@ -332,8 +332,8 @@ export async function updateUserBotSettings(
   }
   if (patch.menuStyle !== undefined) {
     const ms = Number(patch.menuStyle);
-    if (ms !== 1 && ms !== 2) {
-      return { ok: false, error: 'menuStyle must be 1 or 2.' };
+    if (ms !== 1 && ms !== 2 && ms !== 3) {
+      return { ok: false, error: 'menuStyle must be 1 (compact), 2 (boxed), or 3 (cyber).' };
     }
     next.menuStyle = ms;
   }

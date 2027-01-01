@@ -72,7 +72,7 @@ export interface MenuCategoryDef {
 export interface MenuRenderContext {
   prefix: string;
   botMode: 'public' | 'private';
-  menuStyle: 1 | 2;
+  menuStyle: 1 | 2 | 3;
   botName: string;
   ownerName: string;
   latencyMs: number;
@@ -240,23 +240,25 @@ function defaultContext(prefixOrCtx?: string | Partial<MenuRenderContext>): Menu
     return {
       prefix: prefixOrCtx || '.',
       botMode: 'public',
-      menuStyle: 2,
+      menuStyle: 3,
       botName: 'ULTIMATE BOT',
       ownerName: DEFAULT_OWNER_NAME,
       latencyMs: 12,
       uptimeSec: Math.floor(process.uptime()),
-      appUrl: 'https://ultimatebot.vercel.app',
+      appUrl: 'https://ultrab0t-production.up.railway.app',
     };
   }
+  const styleRaw = prefixOrCtx.menuStyle;
+  const menuStyle: 1 | 2 | 3 = styleRaw === 1 ? 1 : styleRaw === 2 ? 2 : 3;
   return {
     prefix: prefixOrCtx.prefix || '.',
     botMode: prefixOrCtx.botMode || 'public',
-    menuStyle: prefixOrCtx.menuStyle === 1 ? 1 : 2,
+    menuStyle,
     botName: prefixOrCtx.botName || 'ULTIMATE BOT',
     ownerName: prefixOrCtx.ownerName || DEFAULT_OWNER_NAME,
     latencyMs: Number.isFinite(prefixOrCtx.latencyMs) ? Math.max(1, Math.round(prefixOrCtx.latencyMs!)) : 12,
     uptimeSec: Number.isFinite(prefixOrCtx.uptimeSec) ? Math.max(0, Math.round(prefixOrCtx.uptimeSec!)) : Math.floor(process.uptime()),
-    appUrl: prefixOrCtx.appUrl || 'https://ultimatebot.vercel.app',
+    appUrl: prefixOrCtx.appUrl || 'https://ultrab0t-production.up.railway.app',
   };
 }
 
@@ -334,12 +336,35 @@ function renderHeroHeader(ctx: MenuRenderContext, title = 'MENU'): string {
   });
 }
 
+function renderCyberHeader(ctx: MenuRenderContext, title: string): string {
+  const modeTag = ctx.botMode === 'private' ? 'PRIVATE // LOCKED' : 'PUBLIC // OPEN';
+  const brand = ctx.botName.toUpperCase().slice(0, 18);
+  return [
+    '```',
+    `┌─[ ⚡ ${brand} :: ${title} ]`,
+    `│ > VER    : v${WORKER_VERSION} (${TOTAL_REAL_COMMANDS} cmds)`,
+    `│ > PREFIX : [ ${ctx.prefix} ]   STYLE: CYBER-3`,
+    `│ > MODE   : ${modeTag}`,
+    `│ > PING   : ${ctx.latencyMs}ms   UP: ${formatBotUptime(ctx.uptimeSec)}`,
+    `│ > OPS    : ${ctx.ownerName.slice(0, 22)}`,
+    '└──────────────────────────────',
+    '```',
+  ].join('\n');
+}
+
+function renderCyberFooter(ctx: MenuRenderContext, hint: string): string {
+  return [
+    `> _${hint}_`,
+    `▸ *${ctx.appUrl}*`,
+  ].join('\n');
+}
+
 export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>): string {
   const ctx = defaultContext(prefixOrCtx);
   const p = ctx.prefix;
-  const header = renderHeroHeader(ctx, 'MENU');
 
   if (ctx.menuStyle === 1) {
+    const header = renderHeroHeader(ctx, 'MENU');
     const lines = MENU_CATEGORIES.map(
       (c) => `${c.id}. *${c.title}* (${c.commands.length}) — *${p}${c.aliases[0]}* — ${c.description}`
     );
@@ -353,6 +378,35 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
     ].join('\n');
   }
 
+  if (ctx.menuStyle === 3) {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const modLines = MENU_CATEGORIES.map((c) => {
+      const tag = c.title.padEnd(10, ' ');
+      return `│ [${pad(c.id)}] ${tag} (${String(c.commands.length).padStart(2, '0')})  ${p}${c.aliases[0]}`;
+    });
+    const quickLines = [
+      `┌─[ ▸ QUICK EXEC ]─────────────`,
+      `│ ${p}allmenu       » all ${TOTAL_REAL_COMMANDS} cmds`,
+      `│ ${p}pair <phone>  » fast link code`,
+      `│ ${p}memory        » saved user nibs`,
+      `│ ${p}ai on|off     » toggle ai brain`,
+      `│ ${p}setmenu 1|2|3 » switch layout`,
+      `└──────────────────────────────`,
+    ];
+    return [
+      renderCyberHeader(ctx, 'SYS'),
+      '```',
+      '┌─[ ◈ MODULES ]────────────────',
+      ...modLines,
+      '└──────────────────────────────',
+      '',
+      ...quickLines,
+      '```',
+      renderCyberFooter(ctx, `Reply 1-${MENU_CATEGORIES.length} to open a module · 0 = home · just chat for AI`),
+    ].join('\n');
+  }
+
+  const header = renderHeroHeader(ctx, 'MENU');
   const indexSection = [
     `╭━━⟦ \`${toMathBold('CATEGORIES')}\` ⟧`,
     '> ╭━',
@@ -370,7 +424,7 @@ export function renderMainMenu(prefixOrCtx?: string | Partial<MenuRenderContext>
     `> ├⊷ *${p}allmenu* — Show all ${TOTAL_REAL_COMMANDS} commands`,
     `> ├⊷ *${p}mode public|private* — Access mode`,
     `> ├⊷ *${p}pair <phone>* — Link WhatsApp code`,
-    `> ├⊷ *${p}setmenu 1|2* — Switch menu layout`,
+    `> ├⊷ *${p}setmenu 1|2|3* — Switch menu layout`,
     '> ╰━',
     '╰━━',
   ].join('\n');
@@ -397,6 +451,28 @@ export function renderCategoryMenu(
       ...detailedLines,
       '',
       `Reply *0* for Main Menu or run *${p}allmenu*.`,
+    ].join('\n');
+  }
+
+  if (ctx.menuStyle === 3) {
+    const pad = String(cat.id).padStart(2, '0');
+    const cmdRows: string[] = [];
+    for (let i = 0; i < cat.commands.length; i += 2) {
+      const a = `${p}${cat.commands[i]}`.padEnd(14, ' ');
+      const b = cat.commands[i + 1] ? `${p}${cat.commands[i + 1]}` : '';
+      cmdRows.push(`│ ▸ ${a}${b}`);
+    }
+    return [
+      '```',
+      `┌─[ ${pad}/${MENU_CATEGORIES.length} :: ${cat.sectionCode} ]`,
+      `│ ${cat.description}`,
+      `├──────────────────────────────`,
+      ...cmdRows,
+      `└──────────────────────────────`,
+      '```',
+      ...detailedLines.slice(0, 12).map((line) => `› ${line}`),
+      '',
+      renderCyberFooter(ctx, `Reply 0 for Main Menu · ${p}allmenu for all ${TOTAL_REAL_COMMANDS} cmds`),
     ].join('\n');
   }
 
@@ -435,13 +511,28 @@ export function renderCategoryMenu(
 
 export function renderAllMenu(prefixOrCtx?: string | Partial<MenuRenderContext>): string {
   const ctx = defaultContext(prefixOrCtx);
-  const header = renderHeroHeader(ctx, 'ALL MENU');
 
   if (ctx.menuStyle === 1) {
+    const header = renderHeroHeader(ctx, 'ALL MENU');
     const blocks = MENU_CATEGORIES.map((c) => `*${c.id}. ${c.title}:* ${c.commands.map((cmd) => `${ctx.prefix}${cmd}`).join(', ')}`);
     return [header, '', ...blocks, '', `_${ctx.appUrl}_`].join('\n');
   }
 
+  if (ctx.menuStyle === 3) {
+    const sections = MENU_CATEGORIES.map((c) => {
+      const cmdLine = c.commands.map((cmd) => `${ctx.prefix}${cmd}`).join(' · ');
+      return `▸ *[${String(c.id).padStart(2, '0')}] ${c.title}* (${c.commands.length})\n  \`${cmdLine}\``;
+    });
+    return [
+      renderCyberHeader(ctx, 'ALL-CMDS'),
+      '',
+      ...sections,
+      '',
+      renderCyberFooter(ctx, `Reply 1-${MENU_CATEGORIES.length} for detailed guide · ${ctx.prefix}setmenu 1|2|3`),
+    ].join('\n');
+  }
+
+  const header = renderHeroHeader(ctx, 'ALL MENU');
   const sections = MENU_CATEGORIES.map((c) => formatCmdSection(c.sectionCode, c.commands));
   return [header, '', ...sections, '', formatFooter(ctx.appUrl)].join('\n\n');
 }
@@ -452,7 +543,7 @@ function getCategoryDetailedLines(catId: number, p: string): string[] {
       return [
         `*${p}mode public|private* — Switch who can run commands`,
         `*${p}pair 2547...* — Generate 8-digit WhatsApp pairing code`,
-        `*${p}setmenu 1|2* — Switch menu design (1=compact, 2=boxed)`,
+        `*${p}setmenu 1|2|3* — Menu layout (1=compact, 2=boxed, 3=cyber)`,
         `*${p}setprefix .* — Change command prefix (. ! / #)`,
         `*${p}setbotname <name>* — Rename your bot in menus`,
         `*${p}setownername <name>* — Change Owner label`,
@@ -925,10 +1016,10 @@ export async function routePlatformCommand(
       return { handled: true, reply: 'Only the bot owner can change the menu style.' };
     }
     const num = Number(argsText.trim());
-    if (num !== 1 && num !== 2) {
+    if (num !== 1 && num !== 2 && num !== 3) {
       return {
         handled: true,
-        reply: `Current menu style: *${settings.menuStyle}*.\nUsage: *${p}setmenu 1* (compact) or *${p}setmenu 2* (boxed).`,
+        reply: `Current menu style: *${settings.menuStyle}*.\nUsage: *${p}setmenu 1* (compact), *${p}setmenu 2* (boxed), or *${p}setmenu 3* (cyber HUD).`,
       };
     }
     await updateUserBotSettings(pool, params.userId, { menuStyle: num });
@@ -939,7 +1030,7 @@ export async function routePlatformCommand(
         title: 'MENUSTYLE',
         rows: [
           ['Style', String(num)],
-          ['Layout', num === 2 ? 'Stylized Boxed' : 'Compact Clean'],
+          ['Layout', num === 3 ? 'Cyber HUD' : num === 2 ? 'Stylized Boxed' : 'Compact Clean'],
         ],
         appUrl,
       }),

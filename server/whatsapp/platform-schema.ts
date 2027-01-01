@@ -444,7 +444,7 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
           user_id TEXT PRIMARY KEY,
           command_prefix TEXT NOT NULL DEFAULT '.',
           bot_mode TEXT NOT NULL DEFAULT 'public',
-          menu_style INTEGER NOT NULL DEFAULT 2,
+          menu_style INTEGER NOT NULL DEFAULT 3,
           owner_name TEXT DEFAULT 'khamic inc',
           ai_enabled BOOLEAN NOT NULL DEFAULT true,
           auto_reply_enabled BOOLEAN NOT NULL DEFAULT true,
@@ -1129,6 +1129,14 @@ export async function ensurePlatformTables(pool: Pool): Promise<void> {
           )
           .catch(() => {});
       }
+
+      // Lean retention & 1,000-user query indexes (idempotent, non-destructive)
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_bot_messages_created_at ON bot_messages (created_at ASC)`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_bot_messages_user_created ON bot_messages (user_id, created_at DESC)`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_ai_usage_key_created ON ai_usage (key_hash, created_at DESC) WHERE key_hash IS NOT NULL`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_worker_jobs_status_updated ON worker_jobs (status, updated_at ASC)`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_wa_view_once_media_age ON whatsapp_view_once_items (captured_at ASC) WHERE media_data_b64 IS NOT NULL`).catch(() => {});
+      await pool.query(`CREATE INDEX IF NOT EXISTS idx_wa_deleted_media_age ON whatsapp_deleted_messages (deleted_at ASC) WHERE media_data_b64 IS NOT NULL`).catch(() => {});
 
       schemaEnsured = true;
     } catch (err) {

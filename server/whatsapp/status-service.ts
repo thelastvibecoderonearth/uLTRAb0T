@@ -422,7 +422,7 @@ export async function ingestStatusMessage(
       messageTimestamp: params.message.messageTimestamp,
       pushName: params.message.pushName,
     });
-    if (rawMessageJson.length > 180_000) rawMessageJson = null;
+    if (rawMessageJson.length > 24_000) rawMessageJson = null;
   } catch {
     rawMessageJson = null;
   }

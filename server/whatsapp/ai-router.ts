@@ -2016,7 +2016,7 @@ function buildContactMemoryBlock(
   ].join('\n');
 }
 
-function extractHeuristicContactInsights(text: string): {
+export function extractHeuristicContactInsights(text: string): {
   displayName?: string;
   likes: string[];
   dislikes: string[];
@@ -2028,35 +2028,115 @@ function extractHeuristicContactInsights(text: string): {
   const dislikes: string[] = [];
   const facts: string[] = [];
   const asks: string[] = [];
+  const seenFacts = new Set<string>();
+  const addFact = (raw: string, maxLen = 90) => {
+    const clean = sanitizeShortText(raw, maxLen);
+    if (!clean || clean.length < 4) return;
+    const key = clean.toLowerCase();
+    if (seenFacts.has(key) || facts.length >= 6) return;
+    seenFacts.add(key);
+    facts.push(clean);
+  };
+
   let displayName: string | undefined;
 
-  const nameMatch = text.match(/\b(?:my name is|call me|i'?m|this is)\s+([A-Z][a-z]{1,20})(?:\b|[.,!])/);
-  if (nameMatch?.[1] && !/^(Fine|Good|Okay|Ok|Tired|Sad|Happy|Here|Ready|Back|Sorry|Doing|Looking|Trying)$/i.test(nameMatch[1])) {
+  const nameMatch = text.match(/\b(?:[Mm]y name is|[Cc]all me|[Ii] go by|[Jj]ina langu ni|[Ii]'?m|[Tt]his is)\s+([A-Z][a-z]{1,20})(?:\b|[.,!])/);
+  if (
+    nameMatch?.[1] &&
+    !/^(Fine|Good|Okay|Ok|Tired|Sad|Happy|Here|Ready|Back|Sorry|Doing|Looking|Trying|Not|Very|So|Just|Still|Going|Coming|Working|From|Sure|Down|Up|Out|In)$/i.test(
+      nameMatch[1]
+    )
+  ) {
     displayName = nameMatch[1].trim();
   }
 
-  const likeRegex = /\b(?:i\s+(?:really\s+)?(?:love|like|enjoy|adore|prefer)|my\s+fav(?:ou?rite)?(?:\s+\w+)?\s+is)\s+([^.,!?\n]{3,55})/gi;
+  const likeRegex = /\b(?:i\s+(?:really\s+)?(?:love|like|enjoy|adore|prefer)|my\s+fav(?:ou?rite)?(?:\s+\w+)?\s+is|napenda)\s+([^.,!?\n]{3,55})/gi;
   let m: RegExpExecArray | null;
   while ((m = likeRegex.exec(text)) !== null && likes.length < 4) {
-    const val = sanitizeShortText(m[1], 60);
+    const val = sanitizeShortText(m[1], 56);
     if (val && !/^(to\s+say|that|it|this|when|if|you\s+to)$/i.test(val)) likes.push(val);
   }
 
-  const dislikeRegex = /\b(?:i\s+(?:really\s+)?(?:hate|dislike|can'?t\s+stand|am\s+allergic\s+to|don'?t\s+like))\s+([^.,!?\n]{3,55})/gi;
+  const dislikeRegex = /\b(?:i\s+(?:really\s+)?(?:hate|dislike|can'?t\s+stand|am\s+allergic\s+to|don'?t\s+like)|sipendi)\s+([^.,!?\n]{3,55})/gi;
   while ((m = dislikeRegex.exec(text)) !== null && dislikes.length < 4) {
-    const val = sanitizeShortText(m[1], 60);
+    const val = sanitizeShortText(m[1], 56);
     if (val) dislikes.push(val);
   }
 
-  const factRegex = /\b(?:i\s+(?:work\s+(?:at|as|in)|live\s+in|study\s+|am\s+a\s+|have\s+a\s+|from\s+))\s*([^.,!?\n]{3,65})/gi;
-  while ((m = factRegex.exec(text)) !== null && facts.length < 4) {
-    const val = sanitizeShortText(m[0], 90);
-    if (val) facts.push(val);
+  // Location, work/study, origin (EN + Swahili cues)
+  const locRegex = /\b(?:i\s+(?:live|stay)\s+in|i'?m\s+(?:based\s+in|from)|i\s+am\s+from|natoka|naishi)\s+([a-z0-9][a-z0-9 ,'-]{1,36})/gi;
+  while ((m = locRegex.exec(text)) !== null) {
+    const place = sanitizeShortText(m[1], 40);
+    if (place) addFact(`Location: ${place}`, 56);
+  }
+
+  const workRegex = /\b(?:i\s+(?:work\s+(?:at|as|in)|study|run\s+a)|i'?m\s+a\s+student\s+at|student\s+at|my\s+job\s+is)\s+([^.,!?\n]{3,55})/gi;
+  while ((m = workRegex.exec(text)) !== null) {
+    const clean = sanitizeShortText(m[0], 72);
+    if (clean) addFact(clean, 72);
+  }
+
+  // Age & birthday nibs
+  const ageMatch = text.match(/\b(?:i\s+am|i'?m|turning)\s+(\d{1,2})\s*(?:years?\s+old|yrs?\s+old|yo)\b/i);
+  if (ageMatch?.[1]) {
+    const ageNum = Number(ageMatch[1]);
+    if (ageNum >= 10 && ageNum <= 99) addFact(`Age: ${ageNum}`, 20);
+  }
+  const bdayMatch = text.match(/\b(?:my\s+birthday\s+is|born\s+on)\s+([^.,!?\n]{3,36})/i);
+  if (bdayMatch?.[1]) addFact(`Birthday: ${bdayMatch[1]}`, 52);
+
+  // Goals, projects & plans
+  const goalRegex = /\b(?:my\s+goal\s+is|i'?m\s+(?:working\s+on|planning\s+to|saving\s+for)|i\s+am\s+(?:working\s+on|planning\s+to|saving\s+for))\s+([^.,!?\n]{3,55})/gi;
+  while ((m = goalRegex.exec(text)) !== null) {
+    const val = sanitizeShortText(m[1], 56);
+    if (val) addFact(`Goal: ${val}`, 68);
+  }
+
+  // People & relationships mentioned (compact nibs like "Brother: Alex", "Bestie: Maya")
+  const relStopwords = /^(?:is|was|has|had|said|told|went|just|and|or|but|likes|loves|hates|always|never|wants|needs|got|did|does|can|will|would|the|this|that|very|really|also|too|now|here|there|my|me|he|she|they|we|you|him|her)$/i;
+  const relRegex = /\b[Mm]y\s+(bro(?:ther)?|sis(?:ter)?|mom|mum|mother|dad|father|gf|girlfriend|bf|boyfriend|wife|husband|partner|boss|friend|bestie|cousin|roommate|mentor)\s+(?:is\s+|named\s+|called\s+)?([A-Z][a-z]{1,18})\b/g;
+  while ((m = relRegex.exec(text)) !== null) {
+    const rawRel = m[1].toLowerCase();
+    const person = m[2].trim();
+    if (relStopwords.test(person)) continue;
+    const relMap: Record<string, string> = {
+      bro: 'Brother',
+      brother: 'Brother',
+      sis: 'Sister',
+      sister: 'Sister',
+      mom: 'Mom',
+      mum: 'Mom',
+      mother: 'Mother',
+      dad: 'Dad',
+      father: 'Father',
+      gf: 'Girlfriend',
+      girlfriend: 'Girlfriend',
+      bf: 'Boyfriend',
+      boyfriend: 'Boyfriend',
+      wife: 'Wife',
+      husband: 'Husband',
+      partner: 'Partner',
+      boss: 'Boss',
+      friend: 'Friend',
+      bestie: 'Bestie',
+      cousin: 'Cousin',
+      roommate: 'Roommate',
+      mentor: 'Mentor',
+    };
+    const label = relMap[rawRel] || rawRel;
+    addFact(`${label}: ${person}`, 40);
+  }
+
+  // Generic self-facts fallback
+  const factRegex = /\b(?:i\s+(?:am\s+a|have\s+a))\s+([^.,!?\n]{3,50})/gi;
+  while ((m = factRegex.exec(text)) !== null) {
+    const val = sanitizeShortText(m[0], 72);
+    if (val) addFact(val, 72);
   }
 
   const askRegex = /\b(?:i\s+(?:need|want|would like|wanna|am looking for|need help with)|can you|could you|help me(?: with)?|tell me|show me|give me|how do i|how to|what is|where can i)\s+([^.!?\n]{3,80})/gi;
   while ((m = askRegex.exec(text)) !== null && asks.length < 3) {
-    const val = sanitizeShortText(m[0], 95);
+    const val = sanitizeShortText(m[0], 90);
     if (val) asks.push(val);
   }
 
@@ -2064,7 +2144,7 @@ function extractHeuristicContactInsights(text: string): {
   const hasEmojis = /\p{Emoji_Presentation}/u.test(trimmed);
   const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
   const mostlyLowercase = trimmed.length >= 6 && trimmed === trimmed.toLowerCase();
-  const hasSlang = /\b(?:yo|bro|fam|wsg|ngl|tbh|fr|lol|lmao|sasa|mambo|niaje|fiti|poa|vipi|buda)\b/i.test(trimmed);
+  const hasSlang = /\b(?:yo|bro|fam|wsg|ngl|tbh|fr|lol|lmao|sasa|mambo|niaje|fiti|poa|vipi|buda|msee|maze)\b/i.test(trimmed);
   const styleTraits = [
     wordCount <= 8 ? 'short casual texter' : wordCount >= 28 ? 'detailed expressive texter' : 'conversational length',
     mostlyLowercase ? 'relaxed lowercase vibe' : 'standard capitalization',

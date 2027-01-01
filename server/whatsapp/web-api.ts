@@ -886,17 +886,17 @@ export async function handleWebApiRequest(
         [token, found.id, maskPhone(found.phone || lastWa), conn.session_id]
       );
       const targetPhone = normalizeWhatsAppPhone(conn.phone_number || found.phone || lastWa) || undefined;
-      const started: { pairingCode?: string | null; qrCode?: string | null } = await ctx.manager
+      const started: { pairingCode?: string | null; qr?: string | null; qrCode?: string | null } = await ctx.manager
         .startSession({
           userId: found.id,
           sessionId: conn.session_id,
           method: 'pairing_code',
           phoneNumber: targetPhone,
           freshAuth: false,
-          waitForCodeMs: 12_000,
+          waitForCodeMs: 15_000,
         })
-        .catch(() => ({ pairingCode: null, qrCode: null }));
-      const rawQr = typeof started.qrCode === 'string' ? started.qrCode : '';
+        .catch(() => ({ pairingCode: null, qr: null, qrCode: null }));
+      const rawQr = typeof started.qr === 'string' && started.qr ? started.qr : typeof started.qrCode === 'string' ? started.qrCode : '';
       const qrDataUrl = rawQr
         ? rawQr.startsWith('data:')
           ? rawQr
@@ -962,17 +962,17 @@ export async function handleWebApiRequest(
         return true;
       }
       const u = await getUserById(ctx.pool, rec.user_id);
-      const started: { pairingCode?: string | null; qrCode?: string | null; status?: string } = await ctx.manager
+      const started: { pairingCode?: string | null; qr?: string | null; qrCode?: string | null; status?: string } = await ctx.manager
         .startSession({
           userId: rec.user_id,
           sessionId: rec.session_id,
           method: nextMethod,
           phoneNumber: nextMethod === 'pairing_code' ? normalizeWhatsAppPhone(u?.phone || null) || undefined : undefined,
           freshAuth: false,
-          waitForCodeMs: 12_000,
+          waitForCodeMs: 15_000,
         })
-        .catch(() => ({ pairingCode: null, qrCode: null, status: 'reconnecting' }));
-      const rawQr = typeof started.qrCode === 'string' ? started.qrCode : '';
+        .catch(() => ({ pairingCode: null, qr: null, qrCode: null, status: 'reconnecting' }));
+      const rawQr = typeof started.qr === 'string' && started.qr ? started.qr : typeof started.qrCode === 'string' ? started.qrCode : '';
       const qrDataUrl = rawQr
         ? rawQr.startsWith('data:')
           ? rawQr
@@ -1145,14 +1145,19 @@ export async function handleWebApiRequest(
         method: reqMethod,
         phoneNumber: phoneNumber || undefined,
         freshAuth: isConnect ? Boolean(body.freshAuth ?? true) : false,
-        waitForCodeMs: isConnect ? 15_000 : 0,
+        waitForCodeMs: isConnect ? 18_000 : 0,
       });
-      const qrDataUrl =
-        result && 'qrCode' in result && typeof result.qrCode === 'string' && result.qrCode
-          ? result.qrCode.startsWith('data:')
+      const rawQr =
+        result && 'qr' in result && typeof result.qr === 'string' && result.qr
+          ? result.qr
+          : result && 'qrCode' in result && typeof result.qrCode === 'string' && result.qrCode
             ? result.qrCode
-            : await QRCode.toDataURL(result.qrCode).catch(() => null)
-          : null;
+            : '';
+      const qrDataUrl = rawQr
+        ? rawQr.startsWith('data:')
+          ? rawQr
+          : await QRCode.toDataURL(rawQr).catch(() => null)
+        : null;
       sendJson(res, 200, { ok: true, ...result, qrDataUrl });
       return true;
     }
